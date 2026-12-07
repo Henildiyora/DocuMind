@@ -7,6 +7,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"io/fs"
 	"log/slog"
 	"net/http"
 	"os"
@@ -20,11 +21,11 @@ import (
 	"github.com/Henildiyora/DocuMind/internal/chat"
 	"github.com/Henildiyora/DocuMind/internal/retrieve"
 	"github.com/Henildiyora/DocuMind/internal/store"
+	"github.com/Henildiyora/DocuMind/internal/web"
 )
 
 const cookieName = "documind_session"
 
-// Server wires handlers.
 type Server struct {
 	Chat      *chat.Service
 	Retriever *retrieve.Retriever
@@ -35,7 +36,6 @@ type Server struct {
 	streams   chan struct{}
 }
 
-// NewServer constructs the API.
 func NewServer(chatSvc *chat.Service, ret *retrieve.Retriever, db *store.DB) *Server {
 	secret := os.Getenv("AUTH_HMAC_SECRET")
 	if secret == "" {
@@ -51,7 +51,6 @@ func NewServer(chatSvc *chat.Service, ret *retrieve.Retriever, db *store.DB) *Se
 	}
 }
 
-// Handler returns the root mux (Go 1.22+ patterns).
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", s.healthz)
@@ -60,6 +59,10 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/chat", s.chat)
 	mux.HandleFunc("GET /api/chunks/{id}", s.chunk)
 	mux.HandleFunc("POST /api/search", s.search)
+	static, err := fs.Sub(web.Dist, "dist")
+	if err == nil {
+		mux.Handle("/", http.FileServer(http.FS(static)))
+	}
 	return s.limit(mux)
 }
 

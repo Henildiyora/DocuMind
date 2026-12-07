@@ -1,4 +1,4 @@
-// Package chat builds grounded prompts, streams answers, and validates citations.
+// Package chat builds prompts, streams answers, and validates citations.
 package chat
 
 import (
@@ -16,13 +16,11 @@ import (
 
 var citeRe = regexp.MustCompile(`\[(\d+)\]`)
 
-// Service answers questions with hybrid_rerank retrieval and streaming.
 type Service struct {
 	Retriever *retrieve.Retriever
 	NVIDIA    *nvidia.Client
 }
 
-// Answer streams a cited reply. onSources is called once before tokens.
 func (s *Service) Answer(ctx context.Context, user access.User, question string, onSources func([]store.ChunkRow) error, onToken func(string) error) error {
 	res, err := s.Retriever.Search(ctx, question, user, retrieve.ModeHybridRerank)
 	if err != nil {
@@ -69,7 +67,6 @@ func buildPrompt(question string, chunks []store.ChunkRow) (system, user string)
 	return system, b.String()
 }
 
-// ValidateCitations drops [n] citations outside 1..nSources.
 func ValidateCitations(answer string, nSources int) string {
 	return citeRe.ReplaceAllStringFunc(answer, func(m string) string {
 		sub := citeRe.FindStringSubmatch(m)

@@ -1,0 +1,6 @@
+{
+  "recall_at_5": {
+    "hybrid_rerank": 0.0
+  },
+  "note": "fill after first real eval"
+}

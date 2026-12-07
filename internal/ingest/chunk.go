@@ -7,14 +7,14 @@ import (
 )
 
 type Chunk struct {
-	ID        string
-	DocID     string
-	DocTitle  string
-	Section   string
-	Text      string
-	StartChar int
-	EndChar   int
-	Groups    []string
+	ID        string   `json:"id"`
+	DocID     string   `json:"doc_id"`
+	DocTitle  string   `json:"doc_title"`
+	Section   string   `json:"section"`
+	Text      string   `json:"text"`
+	StartChar int      `json:"start_char"`
+	EndChar   int      `json:"end_char"`
+	Groups    []string `json:"groups"`
 }
 
 const (

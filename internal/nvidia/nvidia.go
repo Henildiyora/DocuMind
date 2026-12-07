@@ -17,7 +17,6 @@ import (
 	"time"
 )
 
-// Client talks to NVIDIA hosted APIs with simple retry and embed cache.
 type Client struct {
 	APIKey      string
 	BaseURL     string
@@ -29,7 +28,6 @@ type Client struct {
 	cache       sync.Map // content hash -> []float32
 }
 
-// FromEnv builds a client from environment variables.
 func FromEnv() (*Client, error) {
 	key := os.Getenv("NVIDIA_API_KEY")
 	if key == "" {
@@ -54,7 +52,6 @@ func getenv(k, def string) string {
 	return def
 }
 
-// Embed returns a vector for text; inputType is "query" or "passage".
 func (c *Client) Embed(ctx context.Context, text, inputType string) ([]float32, error) {
 	sum := sha256.Sum256([]byte(inputType + "\x00" + text))
 	key := hex.EncodeToString(sum[:])
@@ -81,7 +78,6 @@ func (c *Client) Embed(ctx context.Context, text, inputType string) ([]float32, 
 	return out.Data[0].Embedding, nil
 }
 
-// EmbedMany embeds passages (cached per text).
 func (c *Client) EmbedMany(ctx context.Context, texts []string) ([][]float32, error) {
 	out := make([][]float32, len(texts))
 	for i, t := range texts {

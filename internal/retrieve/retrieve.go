@@ -1,3 +1,4 @@
+// Package retrieve runs ACL-filtered hybrid search with optional rerank.
 package retrieve
 
 import (
@@ -10,7 +11,6 @@ import (
 	"github.com/Henildiyora/DocuMind/internal/store"
 )
 
-// Mode selects ablation path for /api/search.
 type Mode string
 
 const (
@@ -20,19 +20,16 @@ const (
 	ModeHybridRerank Mode = "hybrid_rerank"
 )
 
-// Result is retrieved chunks plus debug stage tags.
 type Result struct {
-	Chunks []store.ChunkRow
-	Debug  map[string]string // chunk id -> stages
+	Chunks []store.ChunkRow  `json:"chunks"`
+	Debug  map[string]string `json:"debug"`
 }
 
-// Retriever runs permission-filtered hybrid retrieval.
 type Retriever struct {
 	DB     *store.DB
 	NVIDIA *nvidia.Client
 }
 
-// Search embeds the query (unless bm25-only), searches, fuses, optionally reranks.
 func (r *Retriever) Search(ctx context.Context, question string, user access.User, mode Mode) (Result, error) {
 	const top = 30
 	var vecHits, bmHits []store.Hit
@@ -78,18 +75,18 @@ func (r *Retriever) Search(ctx context.Context, question string, user access.Use
 
 	debug := map[string]string{}
 	byID := map[string]store.ChunkRow{}
-	mark := func(hits []store.Hit, tag string) {
-		for _, h := range hits {
-			byID[h.ID] = h.ChunkRow
-			if debug[h.ID] == "" {
-				debug[h.ID] = tag
-			} else {
-				debug[h.ID] += "," + tag
-			}
+	for _, h := range vecHits {
+		byID[h.ID] = h.ChunkRow
+		debug[h.ID] = "vector"
+	}
+	for _, h := range bmHits {
+		byID[h.ID] = h.ChunkRow
+		if debug[h.ID] == "" {
+			debug[h.ID] = "bm25"
+		} else {
+			debug[h.ID] += ",bm25"
 		}
 	}
-	mark(vecHits, "vector")
-	mark(bmHits, "bm25")
 
 	var ordered []store.ChunkRow
 	switch mode {

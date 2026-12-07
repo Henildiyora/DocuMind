@@ -102,3 +102,16 @@ NVIDIA API Trial Terms (v. 2025-09-19): trial is for **limited / internal testin
 - Final chat model if Gemma is a poor citation follower
 - Embedding dimension (try 1024 once key works; keep one dim everywhere)
 - Whether to delete remote branch `feat/local-offline-mode` (tagged already)
+
+## Phase 2–4 product dependencies (added)
+
+| What | Why | Version | License |
+|---|---|---|---|
+| `gopkg.in/yaml.v3` | Parse `corpus/groups.yaml` | v3.0.1 | Apache-2.0 / MIT |
+| `golang.org/x/time/rate` | Per-IP rate limit | v0.16.0 | BSD |
+| Vite + React + TypeScript | Spec frontend | Vite 8 / React 19 (from create-vite) | MIT |
+| `requests` (eval) | Call live API from Python eval | ≥2.32 | Apache-2.0 |
+
+Frontend source under `web/src` is **465** lines (budget 600). Go non-test remains **1500**.
+Corpus starter: **100** markdown docs across groups (target ~500 in a later pass once public-source harvest is finished).
+Permission cases: **200** in `eval/permission_cases.jsonl`. Retrieval questions await NVIDIA-backed generation.
