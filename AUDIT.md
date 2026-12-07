@@ -241,3 +241,30 @@ Please reply with:
 8. Any other constraint (repo must keep the local CLI as a subfolder, rename project, etc.)?
 
 I will not start Phase 1 spikes or write product code until you approve.
+
+---
+
+## 12. Phase 0 completion evidence (this phase only)
+
+| Phase 0 requirement | Evidence |
+|---|---|
+| Go branch pushed | `origin/feat/documind_golang_implementation` @ `2667323` |
+| Ask before tagging both versions | Asked in §11; **tags not created yet** |
+| Write `AUDIT.md` (LOC, works, missing, overbuilt, deps, recommend base + deletes) | This file on `cursor/phase0-audit-93ff`; PR #1 |
+| No product code before approval | Diff vs `main` is only `AUDIT.md` + `CURSOR_PROMPT.md` |
+| STOP for OK | Waiting on §11 answers; no `/spikes`, no backend rewrite |
+
+**Phase 0 is complete as an audit deliverable.** Remaining goal work (Phases 1–6) is blocked on your OK.
+
+---
+
+## 13. Proposed Phase 1 plan (≤15 lines) — starts only after you approve
+
+1. Create backup tags you approved; branch `cursor/phase1-spikes-93ff` from the audit branch.
+2. Add throwaway `/spikes/lancedb`: create table, insert vectors, filtered vector search, FTS/BM25 index+query; record pass/fail in `DECISIONS.md`.
+3. If FTS or filters fail → **STOP** (no silent DB swap).
+4. `/spikes/nvidia`: `curl` embed + rerank + streaming chat with approved model names; then thin Go wrappers; note rate limits + trial-terms conclusion.
+5. `/spikes/pdf`: pick one maintained pure-Go PDF lib (last commit <12 months); extract text from 3 sample PDFs + markdown.
+6. Write `.env.example` (no secrets); keep real key in gitignored `.env`.
+7. Delete `/spikes` after results are in `DECISIONS.md`.
+8. **STOP** and wait for your OK before Phase 2.
