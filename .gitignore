@@ -42,6 +42,11 @@ Thumbs.db
 .vscode/
 .idea/
 
-# Env / secrets (none required today, but keep blocked)
+# Env / secrets
 .env
 .env.*
+!.env.example
+
+# Local LanceDB / spike artifacts
+/data/
+/spikes/

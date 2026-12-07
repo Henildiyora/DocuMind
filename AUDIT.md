@@ -268,3 +268,20 @@ I will not start Phase 1 spikes or write product code until you approve.
 6. Write `.env.example` (no secrets); keep real key in gitignored `.env`.
 7. Delete `/spikes` after results are in `DECISIONS.md`.
 8. **STOP** and wait for your OK before Phase 2.
+
+---
+
+## 14. Phase 1 summary (provisional start; STOP again)
+
+**What changed:** backup tags pushed; `DECISIONS.md` + `.env.example`; throwaway `/spikes` run then removed from tree.
+
+**Line counts:** no product backend/frontend yet (spikes deleted).
+
+**Ran:**
+- `CGO_ENABLED=0 go run` LanceDB spike → **ALL SPIKES PASSED** (table, vector+ACL filter, FTS+filter, canary isolation)
+- PDF spike with `Detective-XH/gopdf` → **PASSED** (3 PDFs + markdown)
+- NVIDIA: unauth probes only → embed `nemotron-3.5-embed-1b` live (401); rerank host `ai.api.nvidia.com/.../reranking` live (401); chat candidate `google/gemma-3-4b-it` live (401). **Authenticated curls blocked: no `NVIDIA_API_KEY`.**
+
+**Failed / blocked:** NVIDIA embed/rerank/stream with a real key; exact rerank JSON + embedding dim still TBD after you add the key.
+
+**STOP:** need your API key + confirm models/demo option before Phase 2.
