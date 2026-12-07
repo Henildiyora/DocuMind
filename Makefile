@@ -17,6 +17,12 @@ test:
 
 check: fmt vet test
 	@test -z "$$(gofmt -l .)" || (echo 'gofmt needed' && gofmt -l . && exit 1)
+	@go_n=$$(find . -name '*.go' ! -name '*_test.go' ! -path './.git/*' | xargs wc -l | tail -1 | awk '{print $$1}'); \
+	 test_n=$$(find . -name '*_test.go' ! -path './.git/*' | xargs wc -l | tail -1 | awk '{print $$1}'); \
+	 fe_n=$$(find web/src web/vite.config.ts -type f \( -name '*.ts' -o -name '*.tsx' -o -name '*.css' \) 2>/dev/null | xargs wc -l | tail -1 | awk '{print $$1}'); \
+	 eval_n=$$(wc -l eval/*.py 2>/dev/null | tail -1 | awk '{print $$1}'); \
+	 echo "LOC go=$$go_n (max 1500) tests=$$test_n (max 400) fe=$$fe_n (max 600) eval=$$eval_n (max 300)"; \
+	 test $$go_n -le 1500 && test $$test_n -le 400 && test $$fe_n -le 600 && test $$eval_n -le 300
 
 tidy:
 	go mod tidy

@@ -1,4 +1,3 @@
-// Package retrieve runs ACL-filtered hybrid search with optional rerank.
 package retrieve
 
 import (

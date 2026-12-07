@@ -98,10 +98,10 @@ NVIDIA API Trial Terms (v. 2025-09-19): trial is for **limited / internal testin
 
 ## Not decided yet
 
-- Fly.io vs Render (pricing check at Phase 5)
 - Final chat model if Gemma is a poor citation follower
 - Embedding dimension (try 1024 once key works; keep one dim everywhere)
 - Whether to delete remote branch `feat/local-offline-mode` (tagged already)
+- Public demo under NVIDIA trial ToS (gated / paid NIM / video-only)
 
 ## Phase 2–4 product dependencies (added)
 
@@ -112,6 +112,21 @@ NVIDIA API Trial Terms (v. 2025-09-19): trial is for **limited / internal testin
 | Vite + React + TypeScript | Spec frontend | Vite 8 / React 19 (from create-vite) | MIT |
 | `requests` (eval) | Call live API from Python eval | ≥2.32 | Apache-2.0 |
 
-Frontend source under `web/src` is **465** lines (budget 600). Go non-test remains **1500**.
-Corpus starter: **100** markdown docs across groups (target ~500 in a later pass once public-source harvest is finished).
-Permission cases: **200** in `eval/permission_cases.jsonl`. Retrieval questions await NVIDIA-backed generation.
+Frontend source under `web/src` + vite config is **≤600** lines. Go non-test **≤1500**.
+Corpus: **496** markdown docs across groups. Permission cases: **200**. Retrieval questions await NVIDIA-backed generation.
+
+## Phase 5 hosting choice
+
+**Pick: Fly.io** (always-on; avoids free-tier sleep).
+
+- Machine: `shared-cpu-1x` / 256MB in `iad` ≈ **$2.19 / 30 days** always-on, plus egress (~$0.02/GB NA/EU).
+- Personal orgs may get ~$5/mo free allowance; confirm on your account.
+- Do **not** deploy until NVIDIA trial public-demo policy is accepted and secrets are set (`NVIDIA_API_KEY`, `AUTH_HMAC_SECRET`, `EVAL_TOKEN`).
+- Bake a pre-built LanceDB index into the image (or volume); never ingest on the live server.
+- Abuse polish: per-IP rate limit (5/s), max 8 concurrent chat streams, **200 chats/day** global cap, 500-char question limit.
+
+## Phase 6 CI
+
+- `.github/workflows/eval.yml` on `main` + `workflow_dispatch`.
+- Secrets required: `NVIDIA_API_KEY`, `AUTH_HMAC_SECRET`, `EVAL_TOKEN`.
+- Fails on unauthorized citation / canary leak; recall@5 drop >3pts vs `eval/baseline.json` once questions exist.

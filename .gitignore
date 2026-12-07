@@ -37,8 +37,10 @@ Thumbs.db
 .env
 .env.*
 !.env.example
-# Local LanceDB / spike artifacts
-/data/
+# Local LanceDB / spike artifacts (keep placeholder README for Docker COPY)
+/data/**
+!/data/lancedb/
+!/data/lancedb/README.md
 /spikes/
 /bin/
 web/node_modules/

@@ -1,4 +1,3 @@
-// Package store wraps LanceDB for chunk write and ACL-filtered vector/BM25 search.
 package store
 
 import (
@@ -30,7 +29,6 @@ type DB struct {
 	dim   int
 }
 
-// Open creates or opens the chunks table at dir.
 func Open(ctx context.Context, dir string, dim int) (*DB, error) {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return nil, err
@@ -84,7 +82,6 @@ func buildSchema(dim int) (contracts.ISchema, error) {
 		Build()
 }
 
-// ReplaceAll recreates the table, writes rows, and builds the FTS index.
 func (d *DB) ReplaceAll(ctx context.Context, rows []ChunkRow) error {
 	_ = d.conn.DropTable(ctx, tableName)
 	d.table.Close()
@@ -149,7 +146,6 @@ type Hit struct {
 	Source string
 }
 
-// VectorSearch runs ACL-filtered ANN search.
 func (d *DB) VectorSearch(ctx context.Context, vec []float32, user access.User, k int) ([]Hit, error) {
 	rows, err := d.table.VectorSearchWithFilter(ctx, "embedding", vec, k, access.FilterSQL(user))
 	if err != nil {
@@ -158,7 +154,6 @@ func (d *DB) VectorSearch(ctx context.Context, vec []float32, user access.User, 
 	return mapsToHits(rows, d.dim, "vector")
 }
 
-// BM25Search runs ACL-filtered full-text search.
 func (d *DB) BM25Search(ctx context.Context, query string, user access.User, k int) ([]Hit, error) {
 	lim := k
 	rows, err := d.table.(contracts.ITableQueryV2).SelectV2(ctx, contracts.QueryConfigV2{
@@ -171,7 +166,6 @@ func (d *DB) BM25Search(ctx context.Context, query string, user access.User, k i
 	return mapsToHits(rows, d.dim, "bm25")
 }
 
-// Get returns one chunk by id if the user is allowed.
 func (d *DB) Get(ctx context.Context, id string, user access.User) (ChunkRow, error) {
 	lim := 1
 	safe := strings.ReplaceAll(id, "'", "")

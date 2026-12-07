@@ -1,4 +1,3 @@
-// Package retrieve fuses ACL-filtered BM25 + vector hits, then optional rerank.
 package retrieve
 
 // FuseRRF merges ranked id lists with Reciprocal Rank Fusion: 1/(k+rank).

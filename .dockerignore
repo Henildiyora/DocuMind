@@ -1,0 +1,13 @@
+.git
+.bin
+bin
+web/node_modules
+web/dist
+**/.DS_Store
+.env
+.env.*
+!.env.example
+spikes
+*.md
+!corpus/**/*.md
+!README.md

@@ -1,0 +1,115 @@
+name: eval
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: eval-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  eval:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.27.x"
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Cache LanceDB index
+        uses: actions/cache@v4
+        id: lance-cache
+        with:
+          path: data/lancedb
+          key: lancedb-${{ hashFiles('corpus/**') }}-${{ hashFiles('.env.example') }}
+
+      - name: Build
+        run: make build
+
+      - name: Ingest corpus
+        if: steps.lance-cache.outputs.cache-hit != 'true'
+        env:
+          NVIDIA_API_KEY: ${{ secrets.NVIDIA_API_KEY }}
+          EMBED_DIM: "1024"
+          LANCEDB_PATH: ./data/lancedb
+        run: ./bin/ingest -corpus ./corpus -db ./data/lancedb
+
+      - name: Start server
+        env:
+          NVIDIA_API_KEY: ${{ secrets.NVIDIA_API_KEY }}
+          AUTH_HMAC_SECRET: ${{ secrets.AUTH_HMAC_SECRET }}
+          EVAL_TOKEN: ${{ secrets.EVAL_TOKEN }}
+          LANCEDB_PATH: ./data/lancedb
+          ADDR: ":8080"
+        run: |
+          ./bin/server > /tmp/server.log 2>&1 &
+          echo $! > /tmp/server.pid
+          for i in $(seq 1 30); do
+            curl -fsS http://127.0.0.1:8080/healthz && break
+            sleep 1
+          done
+
+      - name: Install eval deps
+        run: pip install -r eval/requirements.txt
+
+      - name: Permission eval
+        env:
+          DOCUMIND_URL: http://127.0.0.1:8080
+        run: python eval/permission_eval.py
+
+      - name: Retrieval eval
+        env:
+          DOCUMIND_URL: http://127.0.0.1:8080
+          EVAL_TOKEN: ${{ secrets.EVAL_TOKEN }}
+        run: |
+          if [ ! -s eval/questions.jsonl ]; then
+            echo "questions.jsonl empty — skip retrieval until generated"
+            echo '{}' > eval/results.json
+            exit 0
+          fi
+          python eval/retrieve_eval.py
+          python - <<'PY'
+          import json
+          from pathlib import Path
+          res = json.loads(Path("eval/results.json").read_text())
+          base = json.loads(Path("eval/baseline.json").read_text())
+          cur = res.get("hybrid_rerank", {}).get("recall_at_5")
+          old = base.get("recall_at_5", {}).get("hybrid_rerank", 0)
+          if cur is not None and old and cur < old - 0.03:
+              raise SystemExit(f"recall@5 dropped: {cur} < {old}-0.03")
+          print("baseline check ok", cur, old)
+          PY
+
+      - name: Job summary
+        if: always()
+        run: |
+          {
+            echo "## Eval results"
+            echo '```'
+            cat eval/results.json 2>/dev/null || echo "{}"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: eval-results
+          path: eval/results.json
+
+      - name: Stop server
+        if: always()
+        run: kill $(cat /tmp/server.pid) 2>/dev/null || true

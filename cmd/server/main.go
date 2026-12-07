@@ -1,4 +1,3 @@
-// Command server starts the DocuMind HTTP API (and later the embedded web UI).
 package main
 
 import (

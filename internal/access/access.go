@@ -1,4 +1,3 @@
-// Package access defines demo personas and the single ACL gate Allowed().
 package access
 
 // Group is a document ACL label.

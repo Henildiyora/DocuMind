@@ -1,51 +1,137 @@
 # DocuMind
 
-**Permission-aware document Q&A for teams.**
+**Ask your company docs. Get answers you are allowed to see.**
 
-Pick a persona, ask a question, and get a streamed answer grounded only in documents that persona may read — with clickable citations to the exact passage.
+DocuMind is a small demo of **permission-aware RAG**: you pick a persona, ask a question, and the answer streams back with citations — but only from documents that persona may read. Guests never get finance secrets. Finance can see more. That is the whole product idea.
 
-## Try it locally
+---
 
-1. Get an NVIDIA API key: [build.nvidia.com/settings](https://build.nvidia.com/settings)
-2. Configure env:
+## What you get
+
+- Persona login (guest, engineering, finance, hr, legal, executive)
+- Hybrid search: BM25 + vectors, fused with RRF, then NVIDIA rerank
+- Streamed chat with clickable citations to the exact passage
+- Eval suite: permission cases + retrieval metrics (when an API key is set)
+- One Docker image you can run on Fly.io
+
+---
+
+## Quick start (local)
+
+### 1. Get an NVIDIA API key
+
+1. Open [build.nvidia.com](https://build.nvidia.com) and sign in.
+2. Go to **Settings → API Keys** and create a key.
+3. Keep the key private. You will put it in `.env` only (never commit it).
+
+### 2. Configure the app
 
 ```bash
 cp .env.example .env
-# set NVIDIA_API_KEY and AUTH_HMAC_SECRET
 ```
 
-3. Build, ingest the demo corpus, run:
+Edit `.env` and set at least:
+
+| Variable | What it is |
+|---|---|
+| `NVIDIA_API_KEY` | Your NVIDIA key from step 1 |
+| `AUTH_HMAC_SECRET` | Any long random string (cookie signing) |
+| `EVAL_TOKEN` | Random string for the eval-only search API |
+
+### 3. Build, load docs, run
 
 ```bash
-make build    # builds the web UI and Go server
+make build
 set -a && source .env && set +a
-make ingest   # embeds corpus/ into ./data/lancedb
-make run      # http://localhost:8080
+make ingest    # embeds corpus/ into ./data/lancedb (needs the API key)
+make run       # opens http://localhost:8080
 ```
 
-Open the site, choose **guest** vs **finance**, and try:
+In the browser:
 
-- “What is the leave policy?”
-- “How do we roll back a bad deploy?”
-- “What is the Q4 finance forecast?” (guest should not see finance secrets)
+1. Choose a persona (try **guest**, then **finance**).
+2. Ask: *What is the leave policy?*
+3. Ask: *What is the Q4 finance forecast?* as guest — you should **not** see finance-only text.
 
-## How it works
+---
 
-1. **Ingest** parses markdown/PDF, chunks text, embeds with NVIDIA NIM, stores vectors + BM25 in LanceDB with ACL flags.
-2. **Retrieve** filters by persona groups inside the query, runs BM25 + vector search, fuses with RRF, reranks with NVIDIA.
-3. **Chat** answers only from allowed chunks, streams tokens, drops invalid citations.
+## How it works (simple)
+
+1. **Ingest** reads markdown/PDF in `corpus/`, splits into chunks, embeds with NVIDIA NIM, and stores vectors + full-text search in LanceDB with group flags (`public`, `finance`, …).
+2. **Retrieve** applies the persona ACL **inside** the database query, searches BM25 + vectors, fuses ranks (RRF), then reranks with NVIDIA.
+3. **Chat** answers only from allowed chunks, streams tokens, and drops any citation the persona cannot open.
+
+---
+
+## Personas (demo)
+
+| Persona | Can read |
+|---|---|
+| guest | public |
+| engineering | public + engineering |
+| finance | public + finance |
+| hr | public + hr |
+| legal | public + legal |
+| executive | all groups |
+
+---
 
 ## Project layout
 
-- `cmd/server` — HTTP API + embedded React UI  
-- `cmd/ingest` — corpus → LanceDB  
-- `web/` — Vite React frontend (≤600 lines)  
-- `eval/` — retrieval + permission evaluation scripts  
-- `corpus/` — demo documents + `groups.yaml`  
-- `AUDIT.md` / `DECISIONS.md` / `CURSOR_PROMPT.md` — rewrite notes
+| Path | Role |
+|---|---|
+| `cmd/server` | HTTP API + embedded React UI |
+| `cmd/ingest` | Corpus → LanceDB |
+| `internal/` | access, store, retrieve, chat, NVIDIA client, API |
+| `web/` | Vite + React UI (embedded into the Go binary) |
+| `corpus/` | Demo documents (~500) + `groups.yaml` |
+| `eval/` | Permission + retrieval evaluation scripts |
+| `Dockerfile` / `fly.toml` | Deploy |
+| `AUDIT.md` / `DECISIONS.md` | Rewrite notes and dependency choices |
+
+---
+
+## Deploy (Fly.io)
+
+Estimated cost for an always-on small VM: about **$2.19/month** (`shared-cpu-1x`, 256MB, region `iad`) plus egress. Sleeping free tiers are not used (bad first impression).
+
+**Before you deploy, you must approve:**
+
+1. That monthly cost
+2. Whether a public demo is allowed under your NVIDIA trial terms (trial keys often disallow public demos)
+
+```bash
+# After make ingest has produced data/lancedb/
+fly apps create documind-demo   # once
+fly secrets set NVIDIA_API_KEY=... AUTH_HMAC_SECRET=... EVAL_TOKEN=...
+fly deploy
+```
+
+Live demo URL: _coming soon — waiting on API key + your deploy OK_
+
+---
+
+## Eval and CI
+
+```bash
+# with the server running and EVAL_TOKEN set
+python eval/permission_eval.py
+python eval/retrieve_eval.py   # needs eval/questions.jsonl (generated with a key)
+```
+
+GitHub Actions workflow: `.github/workflows/eval.yml` (push to `main` + manual run).  
+It needs repo secrets: `NVIDIA_API_KEY`, `AUTH_HMAC_SECRET`, `EVAL_TOKEN`.
+
+---
 
 ## Status
 
-- Backend + UI are in place on this branch.
-- Full eval numbers and a public live link need `NVIDIA_API_KEY` and a hosting choice (Fly or Render).
-- Older local-CLI versions remain on git tags `audit-*`.
+- Go backend + embedded UI + Docker/Fly/CI configs are on this branch.
+- Full eval numbers, labeled questions, and a public live link need your `NVIDIA_API_KEY` and deploy approval.
+- Older CLI experiments are kept only as git tags: `audit-python-main-2026-12-07`, `audit-go-cli-2026-12-07`, `audit-local-offline-2026-12-07`.
+
+---
+
+## License / notes
+
+Demo corpus is synthetic company-style text for ACL testing. Models and hosted NIM usage follow NVIDIA’s terms.

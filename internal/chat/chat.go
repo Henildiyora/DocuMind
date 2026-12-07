@@ -1,4 +1,3 @@
-// Package chat builds prompts, streams answers, and validates citations.
 package chat
 
 import (

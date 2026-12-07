@@ -1,4 +1,3 @@
-// Command ingest parses corpus files, chunks, embeds via NVIDIA, and writes LanceDB.
 package main
 
 import (

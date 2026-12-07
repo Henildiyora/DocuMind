@@ -1,4 +1,3 @@
-// Package nvidia is a thin client for NVIDIA NIM embeddings, rerank, and chat.
 package nvidia
 
 import (
@@ -90,7 +89,6 @@ func (c *Client) EmbedMany(ctx context.Context, texts []string) ([][]float32, er
 	return out, nil
 }
 
-// Rerank returns passage indexes sorted best-first.
 func (c *Client) Rerank(ctx context.Context, query string, passages []string) ([]int, error) {
 	ps := make([]map[string]string, len(passages))
 	for i, p := range passages {

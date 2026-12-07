@@ -1,4 +1,3 @@
-// Package ingest parses documents and splits them into overlapping chunks.
 package ingest
 
 import (

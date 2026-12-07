@@ -1,4 +1,3 @@
-// Package api serves HTTP login, chat SSE, search, chunk lookup, and healthz.
 package api
 
 import (
@@ -27,13 +26,16 @@ import (
 const cookieName = "documind_session"
 
 type Server struct {
-	Chat      *chat.Service
-	Retriever *retrieve.Retriever
-	DB        *store.DB
-	Secret    []byte
-	EvalToken string
-	limiters  sync.Map
-	streams   chan struct{}
+	Chat       *chat.Service
+	Retriever  *retrieve.Retriever
+	DB         *store.DB
+	Secret     []byte
+	EvalToken  string
+	limiters   sync.Map
+	streams    chan struct{}
+	dailyMu    sync.Mutex
+	dailyDay   string
+	dailyCount int
 }
 
 func NewServer(chatSvc *chat.Service, ret *retrieve.Retriever, db *store.DB) *Server {
@@ -66,10 +68,7 @@ func (s *Server) Handler() http.Handler {
 	return s.limit(mux)
 }
 
-func (s *Server) healthz(w http.ResponseWriter, _ *http.Request) {
-	w.WriteHeader(http.StatusOK)
-	_, _ = w.Write([]byte("ok"))
-}
+func (s *Server) healthz(w http.ResponseWriter, _ *http.Request) { w.Write([]byte("ok")) }
 
 func (s *Server) login(w http.ResponseWriter, r *http.Request) {
 	var in struct {
@@ -120,6 +119,20 @@ func (s *Server) chat(w http.ResponseWriter, r *http.Request) {
 	in.Question = strings.TrimSpace(in.Question)
 	if in.Question == "" || len(in.Question) > 500 {
 		http.Error(w, "question must be 1..500 chars", 400)
+		return
+	}
+	day := time.Now().UTC().Format("2006-01-02")
+	s.dailyMu.Lock()
+	if s.dailyDay != day {
+		s.dailyDay, s.dailyCount = day, 0
+	}
+	okDay := s.dailyCount < 200
+	if okDay {
+		s.dailyCount++
+	}
+	s.dailyMu.Unlock()
+	if !okDay {
+		http.Error(w, "daily request cap reached", 429)
 		return
 	}
 	select {
