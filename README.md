@@ -55,6 +55,10 @@ In the browser:
 
 ---
 
+## Architecture
+
+![DocuMind architecture](docs/architecture.svg)
+
 ## How it works (simple)
 
 1. **Ingest** reads markdown/PDF in `corpus/`, splits into chunks, embeds with NVIDIA NIM, and stores vectors + full-text search in LanceDB with group flags (`public`, `finance`, …).
@@ -127,11 +131,14 @@ It needs repo secrets: `NVIDIA_API_KEY`, `AUTH_HMAC_SECRET`, `EVAL_TOKEN`.
 ## Status
 
 - Go backend + embedded UI + Docker/Fly/CI configs are on this branch.
-- Full eval numbers, labeled questions, and a public live link need your `NVIDIA_API_KEY` and deploy approval.
-- Older CLI experiments are kept only as git tags: `audit-python-main-2026-12-07`, `audit-go-cli-2026-12-07`, `audit-local-offline-2026-12-07`.
+- Corpus: **495 docs**, **~14k chunks** (`./bin/ingest -dry-run`).
+- Eval labels: **100** questions in `eval/questions.jsonl`, **200** permission cases.
+- **Real recall/MRR / live URL** still need your `NVIDIA_API_KEY` and Fly deploy approval — we will not invent scores.
+- Older CLI experiments remain as tags: `audit-python-main-2026-12-07`, `audit-go-cli-2026-12-07`, `audit-local-offline-2026-12-07`.
 
----
+## What you must provide (manual)
 
-## License / notes
-
-Demo corpus is synthetic company-style text for ACL testing. Models and hosted NIM usage follow NVIDIA’s terms.
+1. **NVIDIA API key** — [build.nvidia.com/settings](https://build.nvidia.com/settings) → create key → put in `.env` as `NVIDIA_API_KEY`.
+2. Same key + `AUTH_HMAC_SECRET` + `EVAL_TOKEN` as GitHub Actions secrets (for CI) and Fly secrets (for deploy).
+3. Reply **yes** to Fly always-on cost (~$2.19/mo) and choose NVIDIA trial demo policy (gated / paid NIM / no public API).
+4. Optional: OK to delete old remote branches `feat/documind_golang_implementation` and `feat/local-offline-mode` (already tagged).

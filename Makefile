@@ -4,7 +4,7 @@ BINARY_INGEST := bin/ingest
 export CGO_ENABLED := 0
 export PATH := /usr/local/go/bin:$(PATH)
 
-.PHONY: check fmt vet test build web ingest run tidy clean
+.PHONY: check fmt vet test build web ingest run eval tidy clean
 
 fmt:
 	gofmt -w .
@@ -41,6 +41,11 @@ ingest: build
 
 run: build
 	./$(BINARY_SERVER)
+
+# Requires a running server + EVAL_TOKEN / labeled questions.
+eval:
+	python3 eval/permission_eval.py
+	python3 eval/retrieve_eval.py
 
 clean:
 	rm -rf bin data

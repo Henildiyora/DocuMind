@@ -113,7 +113,7 @@ NVIDIA API Trial Terms (v. 2025-09-19): trial is for **limited / internal testin
 | `requests` (eval) | Call live API from Python eval | ≥2.32 | Apache-2.0 |
 
 Frontend source under `web/src` + vite config is **≤600** lines. Go non-test **≤1500**.
-Corpus: **496** markdown docs across groups. Permission cases: **200**. Retrieval questions await NVIDIA-backed generation.
+Corpus: **495** markdown docs (~14k chunks dry-run). Permission cases: **200**. Labeled questions: **100** in `eval/questions.jsonl` (scores still unmeasured until NVIDIA ingest).
 
 ## Phase 5 hosting choice
 
@@ -130,3 +130,7 @@ Corpus: **496** markdown docs across groups. Permission cases: **200**. Retrieva
 - `.github/workflows/eval.yml` on `main` + `workflow_dispatch`.
 - Secrets required: `NVIDIA_API_KEY`, `AUTH_HMAC_SECRET`, `EVAL_TOKEN`.
 - Fails on unauthorized citation / canary leak; recall@5 drop >3pts vs `eval/baseline.json` once questions exist.
+
+## Phase 3 corpus note
+
+Synthetic demo docs expanded for multi-chunk retrieval. Public-licensed source swap still pending.

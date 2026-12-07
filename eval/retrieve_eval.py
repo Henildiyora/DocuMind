@@ -15,20 +15,42 @@ QUESTIONS = Path(__file__).with_name("questions.jsonl")
 MODES = ["vector", "bm25", "hybrid", "hybrid_rerank"]
 
 
+def chunk_ids(payload: dict) -> list[str]:
+    chunks = payload.get("chunks") or payload.get("Chunks") or []
+    ids = []
+    for c in chunks:
+        if not isinstance(c, dict):
+            continue
+        ids.append(c.get("id") or c.get("ID") or "")
+    return [i for i in ids if i]
+
+
+def hit(q: dict, ids: list[str]) -> tuple[bool, float]:
+    gold = q.get("gold_chunk_id") or ""
+    doc = q.get("gold_doc_id") or (gold.split(":")[0] if gold else "")
+    rank = None
+    for i, cid in enumerate(ids):
+        if cid == gold or (doc and cid.startswith(doc + ":")):
+            rank = i
+            break
+    if rank is None:
+        return False, 0.0
+    return rank < 5, 1.0 / (rank + 1)
+
+
 def main() -> int:
     if not TOKEN:
         print("EVAL_TOKEN required", file=sys.stderr)
         return 2
     if not QUESTIONS.exists() or QUESTIONS.stat().st_size == 0:
-        print("questions.jsonl empty — generate after ingest with NVIDIA_API_KEY", file=sys.stderr)
+        print("questions.jsonl empty", file=sys.stderr)
         return 2
     rows = [json.loads(l) for l in QUESTIONS.open() if l.strip()]
     out = {}
     s = requests.Session()
     s.post(f"{BASE}/api/login", json={"persona": "executive"}, timeout=30).raise_for_status()
     for mode in MODES:
-        hits = 0
-        mrr = 0.0
+        hits = mrr = 0.0
         for q in rows:
             r = s.post(
                 f"{BASE}/api/search",
@@ -38,19 +60,9 @@ def main() -> int:
                 timeout=120,
             )
             r.raise_for_status()
-            ids = [c["Chunk"]["ID"] if "Chunk" in c else c.get("id") for c in r.json().get("Chunks", r.json().get("chunks", []))]
-            # API returns Result with Chunks as store.ChunkRow — JSON field names from Go.
-            payload = r.json()
-            chunks = payload.get("Chunks") or payload.get("chunks") or []
-            ids = []
-            for c in chunks:
-                if isinstance(c, dict):
-                    ids.append(c.get("ID") or c.get("id") or c.get("Chunk", {}).get("ID"))
-            gold = q["gold_chunk_id"]
-            if gold in ids[:5]:
-                hits += 1
-            if gold in ids:
-                mrr += 1.0 / (ids.index(gold) + 1)
+            ok5, rr = hit(q, chunk_ids(r.json()))
+            hits += 1.0 if ok5 else 0.0
+            mrr += rr
         n = max(len(rows), 1)
         out[mode] = {"recall_at_5": hits / n, "mrr": mrr / n, "n": len(rows)}
         print(mode, out[mode])

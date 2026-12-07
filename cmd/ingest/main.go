@@ -21,15 +21,11 @@ func main() {
 	slog.SetDefault(slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelInfo})))
 	corpus := flag.String("corpus", "./corpus", "corpus root with groups.yaml")
 	dbPath := flag.String("db", getenv("LANCEDB_PATH", "./data/lancedb"), "lance db dir")
+	dryRun := flag.Bool("dry-run", false, "parse+chunk only; print counts and exit")
 	flag.Parse()
 
 	dim, _ := strconv.Atoi(getenv("EMBED_DIM", "1024"))
 	ctx := context.Background()
-	nv, err := nvidia.FromEnv()
-	if err != nil {
-		slog.Error("nvidia", "err", err)
-		os.Exit(1)
-	}
 	groups, err := loadGroups(filepath.Join(*corpus, "groups.yaml"))
 	if err != nil {
 		slog.Error("groups", "err", err)
@@ -42,6 +38,9 @@ func main() {
 		}
 		ext := strings.ToLower(filepath.Ext(path))
 		if ext != ".md" && ext != ".txt" && ext != ".pdf" && ext != ".markdown" {
+			return nil
+		}
+		if filepath.Base(path) == "README.md" || filepath.Base(path) == "groups.yaml" {
 			return nil
 		}
 		rel, _ := filepath.Rel(*corpus, path)
@@ -61,6 +60,15 @@ func main() {
 		os.Exit(1)
 	}
 	slog.Info("chunked", "n", len(chunks))
+	if *dryRun {
+		fmt.Printf("dry-run docs_ok chunks=%d\n", len(chunks))
+		return
+	}
+	nv, err := nvidia.FromEnv()
+	if err != nil {
+		slog.Error("nvidia", "err", err)
+		os.Exit(1)
+	}
 	texts := make([]string, len(chunks))
 	for i, c := range chunks {
 		texts[i] = c.Text

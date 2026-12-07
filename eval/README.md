@@ -1,20 +1,25 @@
 # Evaluation
 
-Scripts call the running DocuMind API.
+Scripts call the running DocuMind API. **Never invent scores.**
 
 ## Metrics
 
-- **recall@5** and **MRR**: measured at **chunk** level (gold chunk id must appear in top 5).
-- **Faithfulness**: LLM-judge script (or RAGAS if install works) on answers; judge model recorded in `results.json`.
-- **Permissions**: 200 cases must show zero forbidden chunks, citations, or canary leaks.
+- **recall@5** and **MRR**: gold chunk/doc must appear in top 5 (chunk ids like `finance/audit_01:1`).
+- **Permissions**: 200 cases must show zero canary leaks in answers or citations.
+- **Faithfulness**: optional LLM-judge after chat works with a key.
+
+## Files
+
+- `questions.jsonl` — 100 labeled questions (ready; needs live index)
+- `permission_cases.jsonl` — 200 adversarial cross-role prompts
+- `baseline.json` — filled after the first real eval run
+- `results.json` — written by `retrieve_eval.py`
 
 ## Run
 
 ```bash
-# server must be up with a built index
-pip install -r requirements.txt
-python retrieve_eval.py   # needs questions.jsonl
-python permission_eval.py # needs permission_cases.jsonl
+make build && make ingest && make run   # needs NVIDIA_API_KEY
+# other terminal:
+export DOCUMIND_URL=http://127.0.0.1:8080 EVAL_TOKEN=...
+make eval
 ```
-
-Real numbers are written to `results.json` after a full run with `NVIDIA_API_KEY`. Do not invent scores.
