@@ -190,7 +190,44 @@ I will check current always-on pricing and tell you the monthly cost **before** 
 
 ---
 
-## 10. STOP — need your OK
+## 10. Preflight research (still Phase 0, no code)
+
+Checked public docs while waiting for your OK. These affect Phase 1+ decisions.
+
+### A. `lancedb-go` looks capable (must still spike)
+Docs/examples show: create table, vector search, **`VectorSearchWithFilter` / `.Filter(...)`**, **FTS index (`IndexTypeFts`)** and `FullTextSearch` / `FullTextSearchWithFilter`, plus a hybrid vector+FTS example with built-in RRF. Latest published package appears newer than the prompt’s v0.1.2 note. **Phase 1 spike must still prove this on our machine** before we commit. If the spike fails BM25 or ACL filters, we stop and ask you—no silent DB swap.
+
+### B. Prompt model names are deprecated — need your pick
+On [build.nvidia.com](https://build.nvidia.com) as of this audit:
+
+| Prompt suggestion | Status | Current alternatives (Free Endpoint) |
+|---|---|---|
+| `llama-nemotron-embed-1b-v2` | **Deprecated** | Prefer text: `nvidia/nemotron-3-embed-1b`; multimodal current: `nvidia/nemotron-3.5-embed-1b` |
+| `llama-nemotron-rerank-1b-v2` | **Deprecated** | Prefer `nvidia/nemotron-3.5-rerank-1b` (lighter) or `nvidia/nemotron-3.5-rerank-8b` |
+
+Default I will use in Phase 1 unless you say otherwise: **`nemotron-3-embed-1b` + `nemotron-3.5-rerank-1b`** (text RAG, smaller/cheaper), instruct model still TBD from the catalog via env var.
+
+### C. NVIDIA Trial Terms vs public live demo — decision needed
+From the [NVIDIA API Trial Terms of Service](https://assets.ngc.nvidia.com/products/api-catalog/legal/NVIDIA%20API%20Trial%20Terms%20of%20Service.pdf) (v. Sep 19, 2025):
+
+- Trial access is for **limited trial / internal testing and evaluation**, **not production**.
+- Production needs a separate **Subscription** (e.g. NVIDIA AI Enterprise or a hosted NIM partner).
+- Rate limits exist per model but are **not published**; check the top-right of build.nvidia.com after login. Forum guidance: trial ≈ prototyping/research/dev/test.
+
+**Implication for section 12 (always-on public recruiter demo):** a public URL that anyone can hit, powered by your trial key, is likely **outside trial terms**. Options for you to choose:
+
+1. **Portfolio demo with gate:** live site + strong rate limits, password or “request access”, README says “evaluation demo, not production” — still gray; you accept the risk.
+2. **Compliant path:** self-host NIM / pay a NIM host / AI Enterprise for the public demo; trial key only for local/CI.
+3. **No public NVIDIA calls:** ship the app + precomputed index; demo video/GIF in README; recruiters run locally with their own key — weakest “click a link” story.
+
+I will **not** deploy a wide-open public demo on a trial key until you pick one of these.
+
+### D. Still blocked on credentials
+No `NVIDIA_API_KEY` in this environment. Phase 1 `curl` spikes cannot run until you add one.
+
+---
+
+## 11. STOP — need your OK
 
 Please reply with:
 
@@ -199,6 +236,8 @@ Please reply with:
 3. **Confirm base plan:** new Go tree matching section 4, salvage RRF idea only — yes/no?
 4. **Branch cleanup:** OK to tag then delete `feat/local-offline-mode` later? Keep Go CLI branch forever as archive?
 5. **Secrets:** do you already have a NVIDIA key? Fly or Render preference?
-6. Any other constraint (repo must keep the local CLI as a subfolder, rename project, etc.)?
+6. **Models:** OK with `nemotron-3-embed-1b` + `nemotron-3.5-rerank-1b`, or name others?
+7. **Public demo legality:** option 1, 2, or 3 from section 10C?
+8. Any other constraint (repo must keep the local CLI as a subfolder, rename project, etc.)?
 
 I will not start Phase 1 spikes or write product code until you approve.
