@@ -18,13 +18,18 @@
 
 ### Eval results (fill after first real run — never invent)
 
+**Recall/MRR are chunk-level** (gold `gold_chunk_id` in top 5). Run `make live-eval` once `make probe-nvidia` passes.
+
 | Metric | Value | Notes |
 |---|---|---|
-| recall@5 (hybrid+rerank) | _pending_ | needs working NIM key + `make eval` |
-| MRR | _pending_ | same |
-| Faithfulness | _pending_ | LLM judge |
-| Permission ACL (offline BM25) | **200 checked / 0 fails** | `eval/results-acl.json`; not a NIM recall claim |
-| Permission chat (live) | _pending_ | 200 cases via chat SSE once NIM works |
+| recall@5 vector | _pending_ | `eval/results.json` |
+| recall@5 BM25 | _pending_ | same |
+| recall@5 hybrid | _pending_ | same |
+| recall@5 hybrid+rerank | _pending_ | same |
+| MRR (all modes) | _pending_ | same file |
+| Faithfulness | _pending_ | LLM judge; model recorded in results |
+| Permission ACL (offline BM25) | **200 / 0 fails** | `eval/results-acl.json` |
+| Permission chat (live) | _pending_ | 200 SSE cases; must be 0 canary leaks |
 
 ---
 

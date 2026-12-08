@@ -105,6 +105,8 @@ jobs:
           if [ -z "$NVIDIA_API_KEY" ]; then
             echo "present=false" >> "$GITHUB_OUTPUT"
             echo "NVIDIA_API_KEY secret missing — NIM job will no-op"
+            echo "Add repo secret NVIDIA_API_KEY (Public API Endpoints key from build.nvidia.com model Get API Key)." >> "$GITHUB_STEP_SUMMARY"
+            echo "Also set AUTH_HMAC_SECRET and EVAL_TOKEN secrets for the live eval steps." >> "$GITHUB_STEP_SUMMARY"
           else
             echo "present=true" >> "$GITHUB_OUTPUT"
           fi

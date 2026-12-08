@@ -4,9 +4,10 @@ Scripts call the running DocuMind API. **Never invent scores.**
 
 ## Metrics
 
-- **recall@5** and **MRR**: gold chunk/doc must appear in top 5 (chunk ids like `finance/audit_01:1`).
+- **recall@5** and **MRR** are measured at **chunk level**: the labeled `gold_chunk_id` (e.g. `finance/audit_01:1`) must appear in the top 5 retrieved chunk ids.
+- Ablation modes: `vector`, `bm25`, `hybrid`, `hybrid_rerank` — all written into `results.json`.
 - **Permissions**: 200 cases must show zero canary leaks in answers or citations.
-- **Faithfulness**: optional LLM-judge after chat works with a key.
+- **Faithfulness**: LLM-judge after chat works with a key (judge model recorded in output).
 
 ## Files
 
@@ -18,11 +19,12 @@ Scripts call the running DocuMind API. **Never invent scores.**
 ## Run
 
 ```bash
-make build && make ingest && make run   # needs NVIDIA_API_KEY
-# other terminal:
-export DOCUMIND_URL=http://127.0.0.1:8080 EVAL_TOKEN=...
-make eval
+set -a && source .env && set +a
+make probe-nvidia   # must be embed=200 chat=200
+make live-eval      # ingest + server + permission/retrieval/faithfulness
 ```
+
+Or manually: `make build && make ingest && make run`, then `DOCUMIND_URL=... EVAL_TOKEN=... make eval`.
 
 ## Offline ACL (no NVIDIA)
 

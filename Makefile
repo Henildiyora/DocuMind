@@ -4,7 +4,7 @@ BINARY_INGEST := bin/ingest
 export CGO_ENABLED := 0
 export PATH := /usr/local/go/bin:$(PATH)
 
-.PHONY: check fmt vet test build web ingest run eval eval-acl probe-nvidia tidy clean
+.PHONY: check fmt vet test build web ingest run eval eval-acl probe-nvidia live-eval tidy clean
 
 fmt:
 	gofmt -w .
@@ -56,6 +56,10 @@ eval-acl:
 # Fails unless embed+chat accept the key (Public API Endpoints scope).
 probe-nvidia:
 	python3 scripts/probe_nvidia.py
+
+# One-shot after a working key: probe → ingest → eval → print results.json.
+live-eval:
+	bash scripts/live-eval.sh
 
 clean:
 	rm -rf bin data
