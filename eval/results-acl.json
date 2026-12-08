@@ -1,0 +1,6 @@
+{
+  "mode": "bm25_offline_fake_embed",
+  "checked": 200,
+  "fails": 0,
+  "canary_leaks": 0
+}

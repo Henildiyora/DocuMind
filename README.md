@@ -20,29 +20,31 @@
 
 | Metric | Value | Notes |
 |---|---|---|
-| recall@5 (hybrid+rerank) | _pending_ | `make eval` |
+| recall@5 (hybrid+rerank) | _pending_ | needs working NIM key + `make eval` |
 | MRR | _pending_ | same |
 | Faithfulness | _pending_ | LLM judge |
-| Permission cases | 200 labeled | must be 0 canary / forbidden citation leaks |
+| Permission ACL (offline BM25) | **200 checked / 0 fails** | `eval/results-acl.json`; not a NIM recall claim |
+| Permission chat (live) | _pending_ | 200 cases via chat SSE once NIM works |
 
 ---
 
 ## Quick start (local)
 
-1. Get an NVIDIA API key: [build.nvidia.com/settings](https://build.nvidia.com/settings)
-2. Configure env:
+1. Get an NVIDIA API key from a model page (**Get API Key**), e.g. [nemotron-3.5-embed-1b](https://build.nvidia.com/nvidia/nemotron-3_5-embed-1b) — must include **Public API Endpoints**.
+2. Configure env and prove inference works:
 
 ```bash
 cp .env.example .env
 # set NVIDIA_API_KEY, AUTH_HMAC_SECRET, EVAL_TOKEN
+set -a && source .env && set +a
+make probe-nvidia   # must print embed=200 chat=200
 ```
 
 3. Build, ingest, run:
 
 ```bash
 make build
-set -a && source .env && set +a
-make ingest    # embeds corpus/ into ./data/lancedb
+make ingest    # embeds corpus/ into ./data/lancedb (EMBED_DIM=1024)
 make run       # http://localhost:8080
 ```
 
@@ -102,10 +104,13 @@ GitHub Actions: `.github/workflows/eval.yml` (push to `main` + manual).
 
 ## Status / blockers
 
-- Code + Docker/CI/UI are on this branch; `make check` passes.
-- Offline ACL retrieval: **200/200 pass** (`make eval-acl` with `-fake-embed` fixture).
-- **Blocked on you:** NVIDIA key must include **Public API Endpoints** (create via a model page **Get API Key** on build.nvidia.com — settings-only keys often 403 on inference). Then Fly deploy OK (~$2.19/mo) + trial demo policy.
-- Scores and live URL will be written only from real runs.
+- Code + Docker/CI/UI on `main`; `make check` passes; CI **acl** green (200/0).
+- Offline ACL retrieval: **200/200 pass** (`eval/results-acl.json`).
+- **Blocked on you (credentials):**
+  1. New `NVIDIA_API_KEY` with **Public API Endpoints** → `make probe-nvidia` must succeed (current key: `/v1/models` 200, embed/chat **403**).
+  2. Add the same key as GitHub Actions secret `NVIDIA_API_KEY` so the **nim** CI job runs.
+  3. Fly: approve ~$2.19/mo + NVIDIA trial demo policy, then provide `FLY_API_TOKEN` (or run `fly auth` locally) for live URL.
+- Resume metrics / live demo URL are written only from real runs — never invented.
 
 ## License / notes
 

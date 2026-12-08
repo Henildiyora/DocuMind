@@ -4,7 +4,7 @@ BINARY_INGEST := bin/ingest
 export CGO_ENABLED := 0
 export PATH := /usr/local/go/bin:$(PATH)
 
-.PHONY: check fmt vet test build web ingest run eval eval-acl tidy clean
+.PHONY: check fmt vet test build web ingest run eval eval-acl probe-nvidia tidy clean
 
 fmt:
 	gofmt -w .
@@ -49,8 +49,13 @@ eval:
 	python3 eval/faithfulness_eval.py
 
 # Offline ACL proof (BM25 + fake-embed index). Does not claim NVIDIA metrics.
+# Requires a running server pointed at a -fake-embed LanceDB (see CI acl job).
 eval-acl:
 	python3 eval/permission_retrieval_eval.py
+
+# Fails unless embed+chat accept the key (Public API Endpoints scope).
+probe-nvidia:
+	python3 scripts/probe_nvidia.py
 
 clean:
 	rm -rf bin data

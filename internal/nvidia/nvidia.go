@@ -10,6 +10,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -26,6 +27,7 @@ type Client struct {
 	EmbedModel  string
 	RerankModel string
 	ChatModel   string
+	Dim         int
 	OA          openai.Client
 	HTTP        *http.Client
 	cache       sync.Map
@@ -36,9 +38,10 @@ func FromEnv() (*Client, error) {
 	if key == "" {
 		return nil, fmt.Errorf("NVIDIA_API_KEY not set")
 	}
+	dim, _ := strconv.Atoi(getenv("EMBED_DIM", "1024"))
 	base := getenv("NVIDIA_BASE_URL", "https://integrate.api.nvidia.com/v1")
 	return &Client{
-		APIKey: key, BaseURL: base,
+		APIKey: key, BaseURL: base, Dim: dim,
 		RerankURL:   getenv("NVIDIA_RERANK_URL", "https://ai.api.nvidia.com/v1/retrieval/nvidia/reranking"),
 		EmbedModel:  getenv("NVIDIA_EMBED_MODEL", "nvidia/nemotron-3.5-embed-1b"),
 		RerankModel: getenv("NVIDIA_RERANK_MODEL", "nvidia/nemotron-3.5-rerank-8b"),
@@ -64,7 +67,7 @@ func (c *Client) Embed(ctx context.Context, text, inputType string) ([]float32, 
 	var last error
 	for attempt := 0; attempt < 4; attempt++ {
 		res, err := c.OA.Embeddings.New(ctx, openai.EmbeddingNewParams{
-			Model: c.EmbedModel,
+			Model: c.EmbedModel, Dimensions: openai.Int(int64(c.Dim)),
 			Input: openai.EmbeddingNewParamsInputUnion{OfArrayOfStrings: []string{text}},
 		}, option.WithJSONSet("input_type", inputType))
 		if err != nil {
@@ -97,7 +100,7 @@ func (c *Client) EmbedMany(ctx context.Context, texts []string) ([][]float32, er
 				Embedding []float32 `json:"embedding"`
 			} `json:"data"`
 		}
-		body := map[string]any{"model": c.EmbedModel, "input": texts[start:end], "input_type": "passage"}
+		body := map[string]any{"model": c.EmbedModel, "input": texts[start:end], "input_type": "passage", "dimensions": c.Dim}
 		if err := c.postJSON(ctx, c.BaseURL+"/embeddings", body, &resp); err != nil {
 			return nil, err
 		}
@@ -137,12 +140,8 @@ func (c *Client) Rerank(ctx context.Context, query string, passages []string) ([
 
 func (c *Client) ChatStream(ctx context.Context, system, user string, yield func(string) error) error {
 	params := openai.ChatCompletionNewParams{
-		Model: c.ChatModel,
-		Messages: []openai.ChatCompletionMessageParamUnion{
-			openai.SystemMessage(system),
-			openai.UserMessage(user),
-		},
-		MaxTokens: param.NewOpt(int64(1024)),
+		Model: c.ChatModel, MaxTokens: param.NewOpt(int64(1024)),
+		Messages: []openai.ChatCompletionMessageParamUnion{openai.SystemMessage(system), openai.UserMessage(user)},
 	}
 	var last error
 	for attempt := 0; attempt < 4; attempt++ {
@@ -213,5 +212,5 @@ func (c *Client) postJSON(ctx context.Context, url string, body any, dest any) e
 
 func retryable(err error) bool {
 	s := err.Error()
-	return strings.Contains(s, "429") || strings.Contains(s, "500") || strings.Contains(s, "502") || strings.Contains(s, "503")
+	return strings.Contains(s, "429") || strings.Contains(s, "50")
 }

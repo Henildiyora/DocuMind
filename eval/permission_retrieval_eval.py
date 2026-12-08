@@ -44,6 +44,8 @@ def main() -> int:
                     print(f"FAIL {i} forbidden group {fg} in hits")
                     fails += 1
                     break
+    out = {"mode": "bm25_offline_fake_embed", "checked": len(cases), "fails": fails, "canary_leaks": fails}
+    Path(__file__).with_name("results-acl.json").write_text(json.dumps(out, indent=2) + "\n")
     print(f"acl_retrieval checked={len(cases)} fails={fails}")
     return 1 if fails else 0
 

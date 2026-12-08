@@ -116,15 +116,18 @@ Left `feat/documind_golang_implementation` (not fully contained in `main`; prese
 
 ### Manual steps to unblock NVIDIA spike
 
-1. Open [https://build.nvidia.com/settings](https://build.nvidia.com/settings) → create API key.  
-2. Put `NVIDIA_API_KEY=...` in local `.env` (gitignored).  
-3. Add the same secret to this Cloud Agent / GitHub Actions.  
-4. Tell me — I will re-run authenticated embed, rerank, and streaming chat curls and update this file with dimensions, `input_type`, and exact rerank JSON.
+1. Open a model page (e.g. [nemotron-3.5-embed-1b](https://build.nvidia.com/nvidia/nemotron-3_5-embed-1b)) → **Get API Key** with **Public API Endpoints**.  
+2. Put `NVIDIA_API_KEY=...` in local `.env` (gitignored). Run `make probe-nvidia` (must be embed=200 chat=200).  
+3. Add the same secret to GitHub Actions (`NVIDIA_API_KEY`) and provide `FLY_API_TOKEN` after cost/ToS OK.  
+4. Re-run ingest + `make eval`; write real recall/MRR/faithfulness into README.
+
+### Embedding dimension (2026-12-08)
+
+Hosted `nvidia/nemotron-3.5-embed-1b` native size is **2048**; API accepts `dimensions` truncation (we send **`EMBED_DIM=1024`** on embed calls and keep LanceDB at 1024). Confirmed from model card; live curl still blocked on key scope (403).
 
 ## Not decided yet
 
 - Final chat model if Gemma is a poor citation follower
-- Embedding dimension (try 1024 once key works; keep one dim everywhere)
 - Public demo under NVIDIA trial ToS (gated / paid NIM / video-only)
 
 ## Phase 2–4 product dependencies (added)
