@@ -87,6 +87,8 @@ fly secrets set NVIDIA_API_KEY=... AUTH_HMAC_SECRET=... EVAL_TOKEN=...
 fly deploy   # bake a pre-built data/lancedb into the image after make ingest
 ```
 
+`GET /healthz` → `ok`. `GET /readyz` → JSON `{"ok":true,"nvidia":bool,"db":bool}` (key present vs missing).
+
 ## Eval and CI
 
 ```bash

@@ -56,6 +56,7 @@ func NewServer(chatSvc *chat.Service, ret *retrieve.Retriever, db *store.DB) *Se
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", s.healthz)
+	mux.HandleFunc("GET /readyz", s.readyz)
 	mux.HandleFunc("POST /api/login", s.login)
 	mux.HandleFunc("GET /api/me", s.me)
 	mux.HandleFunc("POST /api/chat", s.chat)
@@ -69,7 +70,9 @@ func (s *Server) Handler() http.Handler {
 }
 
 func (s *Server) healthz(w http.ResponseWriter, _ *http.Request) { w.Write([]byte("ok")) }
-
+func (s *Server) readyz(w http.ResponseWriter, _ *http.Request) {
+	writeJSON(w, map[string]any{"ok": true, "nvidia": s.Chat != nil && s.Chat.NVIDIA != nil, "db": s.DB != nil})
+}
 func (s *Server) login(w http.ResponseWriter, r *http.Request) {
 	var in struct {
 		Persona string `json:"persona"`

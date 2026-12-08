@@ -25,7 +25,6 @@ func main() {
 		os.Exit(1)
 	}
 	defer db.Close()
-
 	nv, err := nvidia.FromEnv()
 	if err != nil {
 		slog.Warn("nvidia unavailable; chat/search disabled until NVIDIA_API_KEY is set", "err", err)
