@@ -170,7 +170,11 @@ func (s *Server) chat(w http.ResponseWriter, r *http.Request) {
 	)
 	if err != nil {
 		slog.Error("chat", "err", err)
-		send("error", map[string]string{"message": "upstream error"})
+		msg := "upstream error"
+		if strings.Contains(err.Error(), "NVIDIA") || strings.Contains(err.Error(), "not configured") {
+			msg = "NVIDIA API unavailable — set NVIDIA_API_KEY with Public API Endpoints"
+		}
+		send("error", map[string]string{"message": msg})
 		return
 	}
 	send("done", map[string]bool{"ok": true})
