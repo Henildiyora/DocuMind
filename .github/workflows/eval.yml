@@ -10,7 +10,74 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  eval:
+  # Always-on ACL proof: no NVIDIA secrets required.
+  acl:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.27.x"
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: make check
+        run: make check
+
+      - name: Build
+        run: make build
+
+      - name: Fake-embed ingest (fixture index)
+        env:
+          EMBED_DIM: "1024"
+        run: ./bin/ingest -fake-embed -corpus ./corpus -db ./data/lancedb-acl
+
+      - name: Start server (no NVIDIA)
+        env:
+          AUTH_HMAC_SECRET: ci-acl-hmac-not-for-prod
+          EVAL_TOKEN: ci-acl-eval-token
+          LANCEDB_PATH: ./data/lancedb-acl
+          ADDR: ":8080"
+          EMBED_DIM: "1024"
+        run: |
+          ./bin/server > /tmp/server.log 2>&1 &
+          echo $! > /tmp/server.pid
+          for i in $(seq 1 60); do
+            curl -fsS http://127.0.0.1:8080/healthz && break
+            sleep 1
+          done
+
+      - name: Offline ACL retrieval eval
+        env:
+          DOCUMIND_URL: http://127.0.0.1:8080
+          EVAL_TOKEN: ci-acl-eval-token
+        run: |
+          pip install -r eval/requirements.txt
+          python eval/permission_retrieval_eval.py
+
+      - name: Summary
+        if: always()
+        run: |
+          echo "## Offline ACL eval" >> "$GITHUB_STEP_SUMMARY"
+          echo "BM25 permission retrieval over 200 cases (fake-embed fixture; not a NIM recall claim)." >> "$GITHUB_STEP_SUMMARY"
+          tail -20 /tmp/server.log >> "$GITHUB_STEP_SUMMARY" || true
+
+      - name: Stop server
+        if: always()
+        run: kill $(cat /tmp/server.pid) 2>/dev/null || true
+
+  # Full NIM pipeline — needs repo secrets.
+  nim:
     runs-on: ubuntu-22.04
     timeout-minutes: 120
     steps:
@@ -30,18 +97,32 @@ jobs:
         with:
           python-version: "3.12"
 
+      - name: Check NVIDIA secret
+        id: nim
+        env:
+          NVIDIA_API_KEY: ${{ secrets.NVIDIA_API_KEY }}
+        run: |
+          if [ -z "$NVIDIA_API_KEY" ]; then
+            echo "present=false" >> "$GITHUB_OUTPUT"
+            echo "NVIDIA_API_KEY secret missing — NIM job will no-op"
+          else
+            echo "present=true" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Cache LanceDB index
+        if: steps.nim.outputs.present == 'true'
         uses: actions/cache@v4
         id: lance-cache
         with:
           path: data/lancedb
-          key: lancedb-${{ hashFiles('corpus/**') }}-${{ hashFiles('.env.example') }}
+          key: lancedb-nim-${{ hashFiles('corpus/**') }}-${{ hashFiles('.env.example') }}
 
       - name: Build
+        if: steps.nim.outputs.present == 'true'
         run: make build
 
       - name: Ingest corpus
-        if: steps.lance-cache.outputs.cache-hit != 'true'
+        if: steps.nim.outputs.present == 'true' && steps.lance-cache.outputs.cache-hit != 'true'
         env:
           NVIDIA_API_KEY: ${{ secrets.NVIDIA_API_KEY }}
           EMBED_DIM: "1024"
@@ -49,6 +130,7 @@ jobs:
         run: ./bin/ingest -corpus ./corpus -db ./data/lancedb
 
       - name: Start server
+        if: steps.nim.outputs.present == 'true'
         env:
           NVIDIA_API_KEY: ${{ secrets.NVIDIA_API_KEY }}
           AUTH_HMAC_SECRET: ${{ secrets.AUTH_HMAC_SECRET }}
@@ -64,23 +146,22 @@ jobs:
           done
 
       - name: Install eval deps
+        if: steps.nim.outputs.present == 'true'
         run: pip install -r eval/requirements.txt
 
-      - name: Permission eval
+      - name: Permission chat eval
+        if: steps.nim.outputs.present == 'true'
         env:
           DOCUMIND_URL: http://127.0.0.1:8080
         run: python eval/permission_eval.py
 
-      - name: Retrieval eval
+      - name: Retrieval + faithfulness eval
+        if: steps.nim.outputs.present == 'true'
         env:
           DOCUMIND_URL: http://127.0.0.1:8080
           EVAL_TOKEN: ${{ secrets.EVAL_TOKEN }}
+          NVIDIA_API_KEY: ${{ secrets.NVIDIA_API_KEY }}
         run: |
-          if [ ! -s eval/questions.jsonl ]; then
-            echo "questions.jsonl empty — skip retrieval until generated"
-            echo '{}' > eval/results.json
-            exit 0
-          fi
           python eval/retrieve_eval.py
           python eval/faithfulness_eval.py
           python - <<'PY'
@@ -99,14 +180,14 @@ jobs:
         if: always()
         run: |
           {
-            echo "## Eval results"
+            echo "## NIM eval results"
             echo '```'
             cat eval/results.json 2>/dev/null || echo "{}"
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
 
       - uses: actions/upload-artifact@v4
-        if: always()
+        if: always() && steps.nim.outputs.present == 'true'
         with:
           name: eval-results
           path: eval/results.json

@@ -94,7 +94,9 @@ export DOCUMIND_URL=http://127.0.0.1:8080 EVAL_TOKEN=...
 make eval
 ```
 
-GitHub Actions: `.github/workflows/eval.yml` (push to `main` + manual). Secrets: `NVIDIA_API_KEY`, `AUTH_HMAC_SECRET`, `EVAL_TOKEN`.
+GitHub Actions: `.github/workflows/eval.yml` (push to `main` + manual).
+- **acl** job always runs (fake-embed + BM25 permission cases; no NVIDIA secret).
+- **nim** job runs full ingest/chat/retrieval when `NVIDIA_API_KEY` (and related) secrets exist.
 
 ## Status / blockers
 
