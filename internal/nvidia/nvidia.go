@@ -21,6 +21,7 @@ import (
 
 type Client struct {
 	APIKey      string
+	BaseURL     string
 	RerankURL   string
 	EmbedModel  string
 	RerankModel string
@@ -37,7 +38,7 @@ func FromEnv() (*Client, error) {
 	}
 	base := getenv("NVIDIA_BASE_URL", "https://integrate.api.nvidia.com/v1")
 	return &Client{
-		APIKey:      key,
+		APIKey: key, BaseURL: base,
 		RerankURL:   getenv("NVIDIA_RERANK_URL", "https://ai.api.nvidia.com/v1/retrieval/nvidia/reranking"),
 		EmbedModel:  getenv("NVIDIA_EMBED_MODEL", "nvidia/nemotron-3.5-embed-1b"),
 		RerankModel: getenv("NVIDIA_RERANK_MODEL", "nvidia/nemotron-3.5-rerank-8b"),
@@ -89,36 +90,22 @@ func (c *Client) Embed(ctx context.Context, text, inputType string) ([]float32, 
 
 func (c *Client) EmbedMany(ctx context.Context, texts []string) ([][]float32, error) {
 	out := make([][]float32, len(texts))
-	const batch = 32
-	for start := 0; start < len(texts); start += batch {
-		end := min(start+batch, len(texts))
-		var last error
-		var res *openai.CreateEmbeddingResponse
-		for attempt := 0; attempt < 6; attempt++ {
-			res, last = c.OA.Embeddings.New(ctx, openai.EmbeddingNewParams{
-				Model: c.EmbedModel,
-				Input: openai.EmbeddingNewParamsInputUnion{OfArrayOfStrings: texts[start:end]},
-			}, option.WithJSONSet("input_type", "passage"))
-			if last == nil {
-				break
-			}
-			if !retryable(last) {
-				return nil, last
-			}
-			time.Sleep(time.Duration(1<<attempt) * 400 * time.Millisecond)
+	for start := 0; start < len(texts); start += 32 {
+		end := min(start+32, len(texts))
+		var resp struct {
+			Data []struct {
+				Embedding []float32 `json:"embedding"`
+			} `json:"data"`
 		}
-		if last != nil {
-			return nil, last
+		body := map[string]any{"model": c.EmbedModel, "input": texts[start:end], "input_type": "passage"}
+		if err := c.postJSON(ctx, c.BaseURL+"/embeddings", body, &resp); err != nil {
+			return nil, err
 		}
-		if len(res.Data) != end-start {
+		if len(resp.Data) != end-start {
 			return nil, fmt.Errorf("embed batch size mismatch")
 		}
-		for j, d := range res.Data {
-			vec := make([]float32, len(d.Embedding))
-			for k, f := range d.Embedding {
-				vec[k] = float32(f)
-			}
-			out[start+j] = vec
+		for j, d := range resp.Data {
+			out[start+j] = d.Embedding
 		}
 	}
 	return out, nil

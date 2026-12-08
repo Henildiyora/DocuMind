@@ -23,3 +23,13 @@ make build && make ingest && make run   # needs NVIDIA_API_KEY
 export DOCUMIND_URL=http://127.0.0.1:8080 EVAL_TOKEN=...
 make eval
 ```
+
+## Offline ACL (no NVIDIA)
+
+```bash
+./bin/ingest -fake-embed   # fixture vectors only — not for resume NIM claims
+# start server without NVIDIA_API_KEY
+EVAL_TOKEN=... make eval-acl
+```
+
+This checks the 200 permission cases against BM25 hits only. Live chat/rerank/recall still need a working NIM key.

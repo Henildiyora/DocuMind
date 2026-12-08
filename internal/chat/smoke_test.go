@@ -38,7 +38,7 @@ func TestE2ESmokeCitedAnswer(t *testing.T) {
 		for _, c := range ingest.SplitText(d.id, d.title, d.text, d.groups) {
 			emb, err := nv.Embed(ctx, c.Text, "passage")
 			if err != nil {
-				if strings.Contains(err.Error(), "403") || strings.Contains(err.Error(), "Authorization failed") {
+				if strings.Contains(err.Error(), "403") {
 					t.Skip(err.Error())
 				}
 				t.Fatal(err)

@@ -162,3 +162,7 @@ Synthetic demo docs expanded for multi-chunk retrieval. Public-licensed source s
 ## openai-go upgrade
 
 Phase follow-up: switched embed+chat to `github.com/openai/openai-go/v3` **v3.111.0** with `option.WithJSONSet("input_type", ...)` for NIM embeddings. Rerank remains plain HTTP.
+
+## ACL mapping fix (2026-12-07)
+
+`corpus/groups.yaml` previously attached `public` to `engineering` and `executive` folders, so guests could retrieve restricted canaries via BM25. Fixed: each restricted folder maps only to its own group. Offline proof: `./bin/ingest -fake-embed` + `make eval-acl` → **200/200 permission retrieval cases pass** (BM25 path; not a NIM recall claim).

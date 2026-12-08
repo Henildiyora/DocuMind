@@ -35,11 +35,11 @@ func (r *Retriever) Search(ctx context.Context, question string, user access.Use
 	var vec []float32
 	var err error
 
-	if r.NVIDIA == nil {
-		return Result{}, fmt.Errorf("NVIDIA client not configured")
-	}
 	needVec := mode == ModeVector || mode == ModeHybrid || mode == ModeHybridRerank
 	needBM := mode == ModeBM25 || mode == ModeHybrid || mode == ModeHybridRerank
+	if r.NVIDIA == nil && (needVec || mode == ModeHybridRerank) {
+		return Result{}, fmt.Errorf("NVIDIA client not configured")
+	}
 
 	if needVec {
 		vec, err = r.NVIDIA.Embed(ctx, question, "query")

@@ -4,7 +4,7 @@ BINARY_INGEST := bin/ingest
 export CGO_ENABLED := 0
 export PATH := /usr/local/go/bin:$(PATH)
 
-.PHONY: check fmt vet test build web ingest run eval tidy clean
+.PHONY: check fmt vet test build web ingest run eval eval-acl tidy clean
 
 fmt:
 	gofmt -w .
@@ -47,6 +47,10 @@ eval:
 	python3 eval/permission_eval.py
 	python3 eval/retrieve_eval.py
 	python3 eval/faithfulness_eval.py
+
+# Offline ACL proof (BM25 + fake-embed index). Does not claim NVIDIA metrics.
+eval-acl:
+	python3 eval/permission_retrieval_eval.py
 
 clean:
 	rm -rf bin data

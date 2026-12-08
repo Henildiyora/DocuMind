@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
 	"flag"
 	"fmt"
 	"log/slog"
@@ -22,6 +23,7 @@ func main() {
 	corpus := flag.String("corpus", "./corpus", "corpus root with groups.yaml")
 	dbPath := flag.String("db", getenv("LANCEDB_PATH", "./data/lancedb"), "lance db dir")
 	dryRun := flag.Bool("dry-run", false, "parse+chunk only; print counts and exit")
+	fakeEmbed := flag.Bool("fake-embed", false, "deterministic local vectors (ACL offline tests only)")
 	flag.Parse()
 
 	dim, _ := strconv.Atoi(getenv("EMBED_DIM", "1024"))
@@ -40,7 +42,7 @@ func main() {
 		if ext != ".md" && ext != ".txt" && ext != ".pdf" && ext != ".markdown" {
 			return nil
 		}
-		if filepath.Base(path) == "README.md" || filepath.Base(path) == "groups.yaml" {
+		if filepath.Base(path) == "README.md" {
 			return nil
 		}
 		rel, _ := filepath.Rel(*corpus, path)
@@ -64,23 +66,27 @@ func main() {
 		fmt.Printf("dry-run docs_ok chunks=%d\n", len(chunks))
 		return
 	}
-	nv, err := nvidia.FromEnv()
-	if err != nil {
+	rows := make([]store.ChunkRow, len(chunks))
+	if *fakeEmbed {
+		for i := range chunks {
+			rows[i] = store.ChunkRow{Chunk: chunks[i], Embedding: fakeVec(chunks[i].Text, dim)}
+		}
+	} else if nv, err := nvidia.FromEnv(); err != nil {
 		slog.Error("nvidia", "err", err)
 		os.Exit(1)
-	}
-	texts := make([]string, len(chunks))
-	for i, c := range chunks {
-		texts[i] = c.Text
-	}
-	embs, err := nv.EmbedMany(ctx, texts)
-	if err != nil {
-		slog.Error("embed", "err", err)
-		os.Exit(1)
-	}
-	rows := make([]store.ChunkRow, len(chunks))
-	for i := range chunks {
-		rows[i] = store.ChunkRow{Chunk: chunks[i], Embedding: embs[i]}
+	} else {
+		texts := make([]string, len(chunks))
+		for i, c := range chunks {
+			texts[i] = c.Text
+		}
+		embs, err := nv.EmbedMany(ctx, texts)
+		if err != nil {
+			slog.Error("embed", "err", err)
+			os.Exit(1)
+		}
+		for i := range chunks {
+			rows[i] = store.ChunkRow{Chunk: chunks[i], Embedding: embs[i]}
+		}
 	}
 	db, err := store.Open(ctx, *dbPath, dim)
 	if err != nil {
@@ -105,6 +111,15 @@ func loadGroups(path string) (map[string][]string, error) {
 		return nil, err
 	}
 	return raw, nil
+}
+
+func fakeVec(text string, dim int) []float32 {
+	sum := sha256.Sum256([]byte(text))
+	out := make([]float32, dim)
+	for i := range out {
+		out[i] = float32(sum[i%len(sum)]) / 255
+	}
+	return out
 }
 
 func getenv(k, d string) string {

@@ -54,18 +54,7 @@ func (s *Service) Answer(ctx context.Context, user access.User, question string,
 	if err != nil {
 		return err
 	}
-	clean := ValidateCitations(buf.String(), len(chunks))
-	for i := 0; i < len(clean); {
-		j := i + 48
-		if j > len(clean) {
-			j = len(clean)
-		}
-		if err := onToken(clean[i:j]); err != nil {
-			return err
-		}
-		i = j
-	}
-	return nil
+	return onToken(ValidateCitations(buf.String(), len(chunks)))
 }
 
 func buildPrompt(question string, chunks []store.ChunkRow) (system, user string) {

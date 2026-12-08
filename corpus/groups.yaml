@@ -1,8 +1,8 @@
+# Folder → ACL groups. Restricted folders must NOT include public.
 public:
   - public
 engineering:
   - engineering
-  - public
 finance:
   - finance
 hr:
@@ -11,4 +11,3 @@ legal:
   - legal
 executive:
   - executive
-  - public
