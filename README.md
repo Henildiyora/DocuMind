@@ -99,7 +99,7 @@ GitHub Actions: `.github/workflows/eval.yml` (push to `main` + manual). Secrets:
 ## Status / blockers
 
 - Code + Docker/CI/UI are on this branch; `make check` passes.
-- **Blocked on you:** NVIDIA API key, Fly deploy OK, optional delete of old `feat/*` remotes (tagged `audit-*`).
+- **Blocked on you:** NVIDIA key must include **Public API Endpoints** (create via a model page **Get API Key** on build.nvidia.com — settings-only keys often 403 on inference). Then Fly deploy OK (~$2.19/mo) + trial demo policy.
 - Scores and live URL will be written only from real runs.
 
 ## License / notes

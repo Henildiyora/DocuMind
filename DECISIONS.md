@@ -89,6 +89,31 @@ NVIDIA API Trial Terms (v. 2025-09-19): trial is for **limited / internal testin
 2. Paid/self-hosted NIM for public traffic, or  
 3. No public NVIDIA calls (video/local-only).
 
+
+### Authenticated key received (2026-12-07 evening ET) — still BLOCKED on inference
+
+Observed with a user-supplied `nvapi-…` key:
+
+- `GET /v1/models` → **200** (catalog visible)
+- `POST /v1/embeddings`, `/v1/chat/completions`, and rerank host → **403** `Authorization failed` (`nvcf-error-source: upstream_status`)
+
+Root cause (NVIDIA forums): key/org missing **Public API Endpoints** scope, or key created via NGC instead of the build.nvidia.com model “Get API Key” flow. Scope cannot be added to an existing key.
+
+**Fix for the account owner:**
+
+1. Sign in at [build.nvidia.com](https://build.nvidia.com).
+2. Open a model card (e.g. `nvidia/nemotron-3.5-embed-1b`) → **Get API Key** (this provisions Public API Endpoints).
+3. Ensure **Public API Endpoints** is selected when the key is created.
+4. Revoke the old key (it was pasted in chat) and put the new key only in `.env`.
+5. Also check free credits / org badge for API access.
+
+Until a working inference key lands, ingest/eval/live demo cannot complete.
+
+## Branch cleanup
+
+Deleted remotes after merge to `main`: all `cursor/phase*-93ff` branches and `feat/local-offline-mode` (kept via tag `audit-local-offline-2026-12-07`).  
+Left `feat/documind_golang_implementation` (not fully contained in `main`; preserved by tag `audit-go-cli-2026-12-07`).
+
 ### Manual steps to unblock NVIDIA spike
 
 1. Open [https://build.nvidia.com/settings](https://build.nvidia.com/settings) → create API key.  
@@ -100,7 +125,6 @@ NVIDIA API Trial Terms (v. 2025-09-19): trial is for **limited / internal testin
 
 - Final chat model if Gemma is a poor citation follower
 - Embedding dimension (try 1024 once key works; keep one dim everywhere)
-- Whether to delete remote branch `feat/local-offline-mode` (tagged already)
 - Public demo under NVIDIA trial ToS (gated / paid NIM / video-only)
 
 ## Phase 2–4 product dependencies (added)
