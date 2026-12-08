@@ -5,43 +5,43 @@ __pycache__/
 
 # C extensions
 *.so
-
 # Distribution / packaging
 build/
 dist/
 *.egg-info/
 *.egg
 MANIFEST
-
 # Virtual environments
 .venv/
 venv/
 env/
 DocuMind_venv/
-
 # Caches
 .pytest_cache/
 .mypy_cache/
 .ruff_cache/
 hf_cache/
-
 # DocuMind per-project index (stores embeddings + BM25 + sqlite)
 .documind/
-
 # Exclusive indexer lock (next to .documind/)
 .documind-index.lock
-
 # Logs
 *.log
-
 # OS
 .DS_Store
 Thumbs.db
-
 # Editor
 .vscode/
 .idea/
-
-# Env / secrets (none required today, but keep blocked)
+# Env / secrets
 .env
 .env.*
+!.env.example
+# Local LanceDB / spike artifacts (keep placeholder README for Docker COPY)
+/data/**
+!/data/lancedb/
+!/data/lancedb/README.md
+/spikes/
+/bin/
+web/node_modules/
+web/dist/

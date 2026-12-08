@@ -1,0 +1,49 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="920" height="420" viewBox="0 0 920 420" role="img" aria-label="DocuMind architecture">
+  <rect width="920" height="420" fill="#0f1419"/>
+  <text x="40" y="42" fill="#e8eef5" font-family="Georgia, serif" font-size="22">DocuMind architecture</text>
+  <text x="40" y="68" fill="#9aafb8" font-family="ui-sans-serif,system-ui" font-size="13">Persona → ACL filter → hybrid retrieve → cited stream</text>
+
+  <rect x="40" y="100" width="160" height="70" rx="8" fill="#1b2430" stroke="#3d4f63"/>
+  <text x="120" y="132" text-anchor="middle" fill="#e8eef5" font-family="ui-sans-serif,system-ui" font-size="14">React UI</text>
+  <text x="120" y="152" text-anchor="middle" fill="#9aafb8" font-family="ui-sans-serif,system-ui" font-size="12">persona + chat</text>
+
+  <rect x="260" y="100" width="180" height="70" rx="8" fill="#1b2430" stroke="#3d4f63"/>
+  <text x="350" y="132" text-anchor="middle" fill="#e8eef5" font-family="ui-sans-serif,system-ui" font-size="14">Go API</text>
+  <text x="350" y="152" text-anchor="middle" fill="#9aafb8" font-family="ui-sans-serif,system-ui" font-size="12">HMAC cookie · SSE</text>
+
+  <rect x="500" y="100" width="180" height="70" rx="8" fill="#1b2430" stroke="#3d4f63"/>
+  <text x="590" y="132" text-anchor="middle" fill="#e8eef5" font-family="ui-sans-serif,system-ui" font-size="14">Retrieve</text>
+  <text x="590" y="152" text-anchor="middle" fill="#9aafb8" font-family="ui-sans-serif,system-ui" font-size="12">BM25 + vector · RRF</text>
+
+  <rect x="740" y="100" width="140" height="70" rx="8" fill="#1b2430" stroke="#3d4f63"/>
+  <text x="810" y="132" text-anchor="middle" fill="#e8eef5" font-family="ui-sans-serif,system-ui" font-size="14">NVIDIA NIM</text>
+  <text x="810" y="152" text-anchor="middle" fill="#9aafb8" font-family="ui-sans-serif,system-ui" font-size="12">embed · rerank · chat</text>
+
+  <rect x="260" y="240" width="180" height="70" rx="8" fill="#1b2430" stroke="#3d4f63"/>
+  <text x="350" y="272" text-anchor="middle" fill="#e8eef5" font-family="ui-sans-serif,system-ui" font-size="14">Ingest CLI</text>
+  <text x="350" y="292" text-anchor="middle" fill="#9aafb8" font-family="ui-sans-serif,system-ui" font-size="12">parse · chunk · embed</text>
+
+  <rect x="500" y="240" width="180" height="70" rx="8" fill="#1b2430" stroke="#3d4f63"/>
+  <text x="590" y="272" text-anchor="middle" fill="#e8eef5" font-family="ui-sans-serif,system-ui" font-size="14">LanceDB</text>
+  <text x="590" y="292" text-anchor="middle" fill="#9aafb8" font-family="ui-sans-serif,system-ui" font-size="12">vectors + FTS + ACL</text>
+
+  <rect x="40" y="240" width="160" height="70" rx="8" fill="#1b2430" stroke="#3d4f63"/>
+  <text x="120" y="272" text-anchor="middle" fill="#e8eef5" font-family="ui-sans-serif,system-ui" font-size="14">Corpus</text>
+  <text x="120" y="292" text-anchor="middle" fill="#9aafb8" font-family="ui-sans-serif,system-ui" font-size="12">~500 docs · groups</text>
+
+  <defs>
+    <marker id="arrow" markerWidth="8" markerHeight="8" refX="6" refY="3" orient="auto">
+      <path d="M0,0 L6,3 L0,6 Z" fill="#6f879e"/>
+    </marker>
+  </defs>
+  <line x1="200" y1="135" x2="255" y2="135" stroke="#6f879e" stroke-width="2" marker-end="url(#arrow)"/>
+  <line x1="440" y1="135" x2="495" y2="135" stroke="#6f879e" stroke-width="2" marker-end="url(#arrow)"/>
+  <line x1="680" y1="135" x2="735" y2="135" stroke="#6f879e" stroke-width="2" marker-end="url(#arrow)"/>
+  <line x1="590" y1="170" x2="590" y2="235" stroke="#6f879e" stroke-width="2" marker-end="url(#arrow)"/>
+  <line x1="350" y1="310" x2="350" y2="175" stroke="#6f879e" stroke-width="2" marker-end="url(#arrow)"/>
+  <line x1="200" y1="275" x2="255" y2="275" stroke="#6f879e" stroke-width="2" marker-end="url(#arrow)"/>
+  <line x1="440" y1="275" x2="495" y2="275" stroke="#6f879e" stroke-width="2" marker-end="url(#arrow)"/>
+
+  <text x="40" y="370" fill="#9aafb8" font-family="ui-sans-serif,system-ui" font-size="12">ACL is applied inside LanceDB queries (pre-filter). Citations are validated against Allowed() before leaving chat.</text>
+  <text x="40" y="392" fill="#9aafb8" font-family="ui-sans-serif,system-ui" font-size="12">Eval scripts hit the live API: 100 labeled questions + 200 permission cases.</text>
+</svg>

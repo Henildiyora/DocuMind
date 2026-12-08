@@ -1,0 +1,22 @@
+# Fly.io app config. Always-on shared-cpu-1x 256MB ≈ $2.19/mo in iad/ewr (plus egress).
+# Deploy only after you approve cost + NVIDIA trial demo policy.
+app = "documind-demo"
+primary_region = "iad"
+
+[build]
+  dockerfile = "Dockerfile"
+
+[env]
+  ADDR = ":8080"
+  LANCEDB_PATH = "/app/data/lancedb"
+
+[http_service]
+  internal_port = 8080
+  force_https = true
+  auto_stop_machines = false
+  auto_start_machines = true
+  min_machines_running = 1
+
+[[vm]]
+  size = "shared-cpu-1x"
+  memory = "256mb"
