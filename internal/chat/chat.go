@@ -43,8 +43,12 @@ func (s *Service) Answer(ctx context.Context, user access.User, question string,
 	if len(chunks) == 0 {
 		return onToken("I couldn't find that in the documents you have access to.")
 	}
+	if s.NVIDIA == nil {
+		return fmt.Errorf("NVIDIA client not configured")
+	}
 	sys, usr := buildPrompt(question, chunks)
 	var buf strings.Builder
+	// Buffer upstream tokens so invalid citations never reach the client.
 	err = s.NVIDIA.ChatStream(ctx, sys, usr, func(tok string) error {
 		buf.WriteString(tok)
 		return nil
@@ -52,8 +56,7 @@ func (s *Service) Answer(ctx context.Context, user access.User, question string,
 	if err != nil {
 		return err
 	}
-	clean := ValidateCitations(buf.String(), len(chunks))
-	return onToken(clean)
+	return onToken(ValidateCitations(buf.String(), len(chunks)))
 }
 
 func buildPrompt(question string, chunks []store.ChunkRow) (system, user string) {

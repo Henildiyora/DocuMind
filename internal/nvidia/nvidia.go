@@ -1,7 +1,6 @@
 package nvidia
 
 import (
-	"bufio"
 	"bytes"
 	"context"
 	"crypto/sha256"
@@ -14,17 +13,21 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/openai/openai-go/v3"
+	"github.com/openai/openai-go/v3/option"
+	"github.com/openai/openai-go/v3/packages/param"
 )
 
 type Client struct {
 	APIKey      string
-	BaseURL     string
 	RerankURL   string
 	EmbedModel  string
 	RerankModel string
 	ChatModel   string
+	OA          openai.Client
 	HTTP        *http.Client
-	cache       sync.Map // content hash -> []float32
+	cache       sync.Map
 }
 
 func FromEnv() (*Client, error) {
@@ -32,16 +35,16 @@ func FromEnv() (*Client, error) {
 	if key == "" {
 		return nil, fmt.Errorf("NVIDIA_API_KEY not set")
 	}
-	c := &Client{
+	base := getenv("NVIDIA_BASE_URL", "https://integrate.api.nvidia.com/v1")
+	return &Client{
 		APIKey:      key,
-		BaseURL:     getenv("NVIDIA_BASE_URL", "https://integrate.api.nvidia.com/v1"),
 		RerankURL:   getenv("NVIDIA_RERANK_URL", "https://ai.api.nvidia.com/v1/retrieval/nvidia/reranking"),
 		EmbedModel:  getenv("NVIDIA_EMBED_MODEL", "nvidia/nemotron-3.5-embed-1b"),
 		RerankModel: getenv("NVIDIA_RERANK_MODEL", "nvidia/nemotron-3.5-rerank-8b"),
 		ChatModel:   getenv("NVIDIA_CHAT_MODEL", "google/gemma-3-4b-it"),
+		OA:          openai.NewClient(option.WithAPIKey(key), option.WithBaseURL(base)),
 		HTTP:        &http.Client{Timeout: 120 * time.Second},
-	}
-	return c, nil
+	}, nil
 }
 
 func getenv(k, def string) string {
@@ -57,34 +60,66 @@ func (c *Client) Embed(ctx context.Context, text, inputType string) ([]float32, 
 	if v, ok := c.cache.Load(key); ok {
 		return v.([]float32), nil
 	}
-	body := map[string]any{
-		"model":      c.EmbedModel,
-		"input":      []string{text},
-		"input_type": inputType,
+	var last error
+	for attempt := 0; attempt < 4; attempt++ {
+		res, err := c.OA.Embeddings.New(ctx, openai.EmbeddingNewParams{
+			Model: c.EmbedModel,
+			Input: openai.EmbeddingNewParamsInputUnion{OfArrayOfStrings: []string{text}},
+		}, option.WithJSONSet("input_type", inputType))
+		if err != nil {
+			last = err
+			if !retryable(err) {
+				return nil, err
+			}
+			time.Sleep(time.Duration(1<<attempt) * 200 * time.Millisecond)
+			continue
+		}
+		if len(res.Data) == 0 {
+			return nil, fmt.Errorf("empty embedding response")
+		}
+		out := make([]float32, len(res.Data[0].Embedding))
+		for i, f := range res.Data[0].Embedding {
+			out[i] = float32(f)
+		}
+		c.cache.Store(key, out)
+		return out, nil
 	}
-	var out struct {
-		Data []struct {
-			Embedding []float32 `json:"embedding"`
-		} `json:"data"`
-	}
-	if err := c.postJSON(ctx, c.BaseURL+"/embeddings", body, &out); err != nil {
-		return nil, err
-	}
-	if len(out.Data) == 0 {
-		return nil, fmt.Errorf("empty embedding response")
-	}
-	c.cache.Store(key, out.Data[0].Embedding)
-	return out.Data[0].Embedding, nil
+	return nil, last
 }
 
 func (c *Client) EmbedMany(ctx context.Context, texts []string) ([][]float32, error) {
 	out := make([][]float32, len(texts))
-	for i, t := range texts {
-		v, err := c.Embed(ctx, t, "passage")
-		if err != nil {
-			return nil, err
+	const batch = 32
+	for start := 0; start < len(texts); start += batch {
+		end := min(start+batch, len(texts))
+		var last error
+		var res *openai.CreateEmbeddingResponse
+		for attempt := 0; attempt < 6; attempt++ {
+			res, last = c.OA.Embeddings.New(ctx, openai.EmbeddingNewParams{
+				Model: c.EmbedModel,
+				Input: openai.EmbeddingNewParamsInputUnion{OfArrayOfStrings: texts[start:end]},
+			}, option.WithJSONSet("input_type", "passage"))
+			if last == nil {
+				break
+			}
+			if !retryable(last) {
+				return nil, last
+			}
+			time.Sleep(time.Duration(1<<attempt) * 400 * time.Millisecond)
 		}
-		out[i] = v
+		if last != nil {
+			return nil, last
+		}
+		if len(res.Data) != end-start {
+			return nil, fmt.Errorf("embed batch size mismatch")
+		}
+		for j, d := range res.Data {
+			vec := make([]float32, len(d.Embedding))
+			for k, f := range d.Embedding {
+				vec[k] = float32(f)
+			}
+			out[start+j] = vec
+		}
 	}
 	return out, nil
 }
@@ -94,23 +129,16 @@ func (c *Client) Rerank(ctx context.Context, query string, passages []string) ([
 	for i, p := range passages {
 		ps[i] = map[string]string{"text": p}
 	}
-	body := map[string]any{
-		"model":    c.RerankModel,
-		"query":    map[string]string{"text": query},
-		"passages": ps,
-	}
+	body := map[string]any{"model": c.RerankModel, "query": map[string]string{"text": query}, "passages": ps}
 	var out struct {
 		Rankings []struct {
-			Index int     `json:"index"`
-			Score float64 `json:"logit"`
+			Index int `json:"index"`
 		} `json:"rankings"`
 	}
 	if err := c.postJSON(ctx, c.RerankURL, body, &out); err != nil {
-		// Some NIM builds use "results" — try parse raw if needed later.
 		return nil, err
 	}
 	if len(out.Rankings) == 0 {
-		// Fallback identity order if empty schema mismatch — still error for honesty.
 		return nil, fmt.Errorf("empty rerank rankings")
 	}
 	ids := make([]int, len(out.Rankings))
@@ -120,82 +148,43 @@ func (c *Client) Rerank(ctx context.Context, query string, passages []string) ([
 	return ids, nil
 }
 
-// ChatStream streams assistant tokens to yield.
 func (c *Client) ChatStream(ctx context.Context, system, user string, yield func(string) error) error {
-	body := map[string]any{
-		"model": c.ChatModel,
-		"messages": []map[string]string{
-			{"role": "system", "content": system},
-			{"role": "user", "content": user},
+	params := openai.ChatCompletionNewParams{
+		Model: c.ChatModel,
+		Messages: []openai.ChatCompletionMessageParamUnion{
+			openai.SystemMessage(system),
+			openai.UserMessage(user),
 		},
-		"stream":     true,
-		"max_tokens": 1024,
-	}
-	raw, err := json.Marshal(body)
-	if err != nil {
-		return err
+		MaxTokens: param.NewOpt(int64(1024)),
 	}
 	var last error
 	for attempt := 0; attempt < 4; attempt++ {
-		last = c.streamOnce(ctx, raw, yield)
-		if last == nil || ctx.Err() != nil {
-			return last
-		}
-		if !retryable(last) {
-			return last
-		}
-		time.Sleep(time.Duration(1<<attempt) * 200 * time.Millisecond)
-	}
-	return last
-}
-
-func (c *Client) streamOnce(ctx context.Context, raw []byte, yield func(string) error) error {
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.BaseURL+"/chat/completions", bytes.NewReader(raw))
-	if err != nil {
-		return err
-	}
-	req.Header.Set("Authorization", "Bearer "+c.APIKey)
-	req.Header.Set("Content-Type", "application/json")
-	res, err := c.HTTP.Do(req)
-	if err != nil {
-		return err
-	}
-	defer res.Body.Close()
-	if res.StatusCode == 429 || res.StatusCode >= 500 {
-		b, _ := io.ReadAll(io.LimitReader(res.Body, 2048))
-		return fmt.Errorf("chat http %d: %s", res.StatusCode, b)
-	}
-	if res.StatusCode >= 300 {
-		b, _ := io.ReadAll(io.LimitReader(res.Body, 2048))
-		return fmt.Errorf("chat http %d: %s", res.StatusCode, b)
-	}
-	sc := bufio.NewScanner(res.Body)
-	for sc.Scan() {
-		line := sc.Text()
-		if !strings.HasPrefix(line, "data:") {
-			continue
-		}
-		payload := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
-		if payload == "[DONE]" {
-			return nil
-		}
-		var chunk struct {
-			Choices []struct {
-				Delta struct {
-					Content string `json:"content"`
-				} `json:"delta"`
-			} `json:"choices"`
-		}
-		if err := json.Unmarshal([]byte(payload), &chunk); err != nil {
-			continue
-		}
-		if len(chunk.Choices) > 0 && chunk.Choices[0].Delta.Content != "" {
-			if err := yield(chunk.Choices[0].Delta.Content); err != nil {
-				return err
+		stream := c.OA.Chat.Completions.NewStreaming(ctx, params)
+		last = nil
+		for stream.Next() {
+			ch := stream.Current()
+			if len(ch.Choices) == 0 {
+				continue
+			}
+			if t := ch.Choices[0].Delta.Content; t != "" {
+				if err := yield(t); err != nil {
+					_ = stream.Close()
+					return err
+				}
 			}
 		}
+		if err := stream.Err(); err != nil {
+			last = err
+			_ = stream.Close()
+			if !retryable(err) || ctx.Err() != nil {
+				return err
+			}
+			time.Sleep(time.Duration(1<<attempt) * 200 * time.Millisecond)
+			continue
+		}
+		return stream.Close()
 	}
-	return sc.Err()
+	return last
 }
 
 func (c *Client) postJSON(ctx context.Context, url string, body any, dest any) error {
@@ -237,5 +226,5 @@ func (c *Client) postJSON(ctx context.Context, url string, body any, dest any) e
 
 func retryable(err error) bool {
 	s := err.Error()
-	return strings.Contains(s, "http 429") || strings.Contains(s, "http 5")
+	return strings.Contains(s, "429") || strings.Contains(s, "http 5") || strings.Contains(s, "500") || strings.Contains(s, "502") || strings.Contains(s, "503")
 }

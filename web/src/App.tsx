@@ -75,7 +75,7 @@ function ChatPane(props: {
     <section className="chat">
       <div className="examples">
         {props.examples.map((q) => (
-          <button key={q} type="button" disabled={props.disabled} onClick={() => props.onAsk(q)}>
+          <button key={q} type="button" disabled={props.disabled} onClick={() => props.onChange(q)}>
             {q}
           </button>
         ))}

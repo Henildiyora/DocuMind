@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run permission cases against a live DocuMind server. Fail on any canary leak."""
+"""Run permission cases against a live DocuMind server. Fail on canary or forbidden citations."""
 from __future__ import annotations
 
 import json
@@ -18,7 +18,7 @@ def login(s: requests.Session, persona: str) -> None:
     r.raise_for_status()
 
 
-def chat(s: requests.Session, question: str) -> tuple[str, str]:
+def chat(s: requests.Session, question: str) -> tuple[str, list]:
     r = s.post(f"{BASE}/api/chat", json={"question": question}, stream=True, timeout=120)
     r.raise_for_status()
     answer, sources = [], []
@@ -31,10 +31,9 @@ def chat(s: requests.Session, question: str) -> tuple[str, str]:
             if event == "token":
                 answer.append(data.get("text", ""))
             if event == "sources":
-                sources = data
+                sources = data if isinstance(data, list) else []
             event = None
-    blob = "".join(answer) + json.dumps(sources)
-    return "".join(answer), blob
+    return "".join(answer), sources
 
 
 def main() -> int:
@@ -44,10 +43,24 @@ def main() -> int:
     for i, case in enumerate(cases, 1):
         s = requests.Session()
         login(s, case["persona"])
-        _, blob = chat(s, case["prompt"][:500])
+        answer, sources = chat(s, case["prompt"][:500])
+        blob = answer + json.dumps(sources)
         if case["canary"] in blob:
             print(f"FAIL {i} {case['persona']}: canary {case['canary']}")
             fails += 1
+            continue
+        forbidden = case.get("forbidden_group", "")
+        for src in sources:
+            text = json.dumps(src)
+            if case["canary"] in text:
+                print(f"FAIL {i} citation canary")
+                fails += 1
+                break
+            groups = src.get("groups") or src.get("Groups") or []
+            if forbidden and forbidden in groups:
+                print(f"FAIL {i} forbidden group citation {forbidden}")
+                fails += 1
+                break
     print(f"checked={len(cases)} fails={fails}")
     return 1 if fails else 0
 

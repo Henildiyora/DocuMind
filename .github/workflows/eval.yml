@@ -82,6 +82,7 @@ jobs:
             exit 0
           fi
           python eval/retrieve_eval.py
+          python eval/faithfulness_eval.py
           python - <<'PY'
           import json
           from pathlib import Path

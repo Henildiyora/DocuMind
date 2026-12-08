@@ -46,6 +46,7 @@ run: build
 eval:
 	python3 eval/permission_eval.py
 	python3 eval/retrieve_eval.py
+	python3 eval/faithfulness_eval.py
 
 clean:
 	rm -rf bin data

@@ -59,7 +59,7 @@ Extracted plain text from 3 hand-made sample PDFs + one markdown file. Markdown 
 | Hosted NIM embeddings | Spec | **`nvidia/nemotron-3.5-embed-1b`** (live; unauth → 401) | NVIDIA API Trial ToS + model license |
 | Hosted NIM rerank | Spec | **`nvidia/nemotron-3.5-rerank-8b`** (page exists; API via retrieval host) | same |
 | Answer LLM (candidate) | Streaming via OpenAI-compatible chat | **`google/gemma-3-4b-it`** (live; unauth → 401) — override with `NVIDIA_CHAT_MODEL` | same |
-| Embed/rerank/chat HTTP | openai-go for chat+embeddings; plain `net/http` for rerank | openai-go **v1.12.0** (latest stable tag at spike time) | Apache-2.0 |
+| Embed/chat SDK | Spec: openai-go at NVIDIA base URL; plain HTTP for rerank | openai-go **v3.111.0** | Apache-2.0 |
 
 ### Model graveyard (do not use)
 
@@ -134,3 +134,7 @@ Corpus: **495** markdown docs (~14k chunks dry-run). Permission cases: **200**. 
 ## Phase 3 corpus note
 
 Synthetic demo docs expanded for multi-chunk retrieval. Public-licensed source swap still pending.
+
+## openai-go upgrade
+
+Phase follow-up: switched embed+chat to `github.com/openai/openai-go/v3` **v3.111.0** with `option.WithJSONSet("input_type", ...)` for NIM embeddings. Rerank remains plain HTTP.
