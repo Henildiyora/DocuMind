@@ -226,5 +226,5 @@ func (c *Client) postJSON(ctx context.Context, url string, body any, dest any) e
 
 func retryable(err error) bool {
 	s := err.Error()
-	return strings.Contains(s, "429") || strings.Contains(s, "http 5") || strings.Contains(s, "500") || strings.Contains(s, "502") || strings.Contains(s, "503")
+	return strings.Contains(s, "429") || strings.Contains(s, "500") || strings.Contains(s, "502") || strings.Contains(s, "503")
 }

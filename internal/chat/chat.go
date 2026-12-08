@@ -25,7 +25,6 @@ func (s *Service) Answer(ctx context.Context, user access.User, question string,
 	if err != nil {
 		return err
 	}
-	// Layer 2: assert Allowed before prompt build.
 	chunks := make([]store.ChunkRow, 0, len(res.Chunks))
 	for _, c := range res.Chunks {
 		acl := map[access.Group]bool{}
@@ -48,7 +47,6 @@ func (s *Service) Answer(ctx context.Context, user access.User, question string,
 	}
 	sys, usr := buildPrompt(question, chunks)
 	var buf strings.Builder
-	// Buffer upstream tokens so invalid citations never reach the client.
 	err = s.NVIDIA.ChatStream(ctx, sys, usr, func(tok string) error {
 		buf.WriteString(tok)
 		return nil
@@ -56,7 +54,18 @@ func (s *Service) Answer(ctx context.Context, user access.User, question string,
 	if err != nil {
 		return err
 	}
-	return onToken(ValidateCitations(buf.String(), len(chunks)))
+	clean := ValidateCitations(buf.String(), len(chunks))
+	for i := 0; i < len(clean); {
+		j := i + 48
+		if j > len(clean) {
+			j = len(clean)
+		}
+		if err := onToken(clean[i:j]); err != nil {
+			return err
+		}
+		i = j
+	}
+	return nil
 }
 
 func buildPrompt(question string, chunks []store.ChunkRow) (system, user string) {

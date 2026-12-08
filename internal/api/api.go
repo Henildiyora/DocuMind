@@ -150,14 +150,15 @@ func (s *Server) chat(w http.ResponseWriter, r *http.Request) {
 	err = s.Chat.Answer(r.Context(), u, in.Question,
 		func(chunks []store.ChunkRow) error {
 			type src struct {
-				N     int    `json:"n"`
-				ID    string `json:"id"`
-				Title string `json:"title"`
-				Text  string `json:"text"`
+				N      int      `json:"n"`
+				ID     string   `json:"id"`
+				Title  string   `json:"title"`
+				Text   string   `json:"text"`
+				Groups []string `json:"groups"`
 			}
 			out := make([]src, len(chunks))
 			for i, c := range chunks {
-				out[i] = src{N: i + 1, ID: c.ID, Title: c.DocTitle, Text: c.Text}
+				out[i] = src{N: i + 1, ID: c.ID, Title: c.DocTitle, Text: c.Text, Groups: c.Groups}
 			}
 			send("sources", out)
 			return nil
