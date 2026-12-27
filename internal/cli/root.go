@@ -29,6 +29,7 @@ func NewRootCmd() *cobra.Command {
 		newIndexCmd(),
 		newResetCmd(),
 		newSearchCmd(),
+		newSymbolCmd(),
 	)
 	return root
 }

@@ -77,6 +77,8 @@ func printStats(s indexer.Stats) {
 		{"Unchanged", fmt.Sprintf("%d", s.UnchangedFiles)},
 		{"Removed", cliui.Red(fmt.Sprintf("%d", s.RemovedFiles))},
 		{"Total chunks", fmt.Sprintf("%d", s.TotalChunks)},
+		{"Total symbols", fmt.Sprintf("%d", s.TotalSymbols)},
+		{"Total calls", fmt.Sprintf("%d", s.TotalCalls)},
 	}
 	for _, r := range rows {
 		fmt.Fprintf(os.Stdout, "  %-18s %s\n", r[0], r[1])

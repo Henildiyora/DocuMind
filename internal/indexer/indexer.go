@@ -1,5 +1,5 @@
 // Package indexer orchestrates the local indexing pipeline: walk -> chunk ->
-// store (SQLite metadata + FTS5 trigram index).
+// extract symbols/calls/imports -> store in SQLite (metadata, FTS5, call graph).
 package indexer
 
 import (
@@ -13,6 +13,7 @@ import (
 	"github.com/Henildiyora/DocuMind/internal/chunker"
 	"github.com/Henildiyora/DocuMind/internal/config"
 	"github.com/Henildiyora/DocuMind/internal/ignorerules"
+	"github.com/Henildiyora/DocuMind/internal/navigation"
 	"github.com/Henildiyora/DocuMind/internal/store"
 )
 
@@ -20,7 +21,7 @@ import (
 var ErrLocked = errors.New("another documind index is running (project locked)")
 
 const (
-	schemaVersion = 1
+	schemaVersion = 2
 	lockTimeout   = 10 * time.Minute
 )
 
@@ -32,6 +33,8 @@ type Stats struct {
 	UnchangedFiles int
 	RemovedFiles   int
 	TotalChunks    int
+	TotalSymbols   int
+	TotalCalls     int
 }
 
 // Options tunes a build.
@@ -47,6 +50,8 @@ type state struct {
 	IndexedAt     string  `json:"indexed_at"`
 	MaxMtime      float64 `json:"max_mtime_at_index"`
 	ChunkCount    int     `json:"chunk_count"`
+	SymbolCount   int     `json:"symbol_count"`
+	CallCount     int     `json:"call_count"`
 }
 
 func (o Options) progress(phase string, done, total int) {
@@ -100,8 +105,8 @@ func BuildOrUpdate(_ context.Context, root string, cfg config.Config, opts Optio
 }
 
 // buildLocked performs the indexing pass while the caller holds the project
-// lock: diff files against SQLite, purge stale rows (and their FTS5 entries),
-// and chunk/insert only new or modified files.
+// lock: diff files against SQLite, purge stale rows (chunks, FTS5, symbols,
+// calls, imports), and re-chunk/re-extract only new or modified files.
 func buildLocked(root string, cfg config.Config, opts Options) (Stats, error) {
 	paths := PathsFor(root, cfg)
 	var stats Stats
@@ -158,18 +163,29 @@ func buildLocked(root string, cfg config.Config, opts Options) (Stats, error) {
 	}
 	stats.RemovedFiles = len(removed)
 
-	// Purge stale metadata and FTS5 rows for removed and modified files.
+	// Purge stale metadata, FTS5, symbol, call, and import rows for removed and
+	// modified files.
 	toPurge := append(append([]string{}, removed...), relPaths(newOrChanged)...)
 	if err := db.DeleteFiles(toPurge); err != nil {
 		return stats, err
 	}
 
-	// Chunk new or changed files and persist both metadata and FTS5 entries.
+	// Chunk and extract symbols/calls/imports for new or changed files.
 	var newChunks []chunker.Chunk
+	var newSymbols []store.SymbolRow
+	var newCalls []store.CallRow
+	var newImports []store.ImportRow
 	for i, rec := range newOrChanged {
 		opts.progress("chunking", i, max(len(newOrChanged), 1))
 		chunks := chunker.ChunksForFile(rec, cfg)
 		newChunks = append(newChunks, chunks...)
+
+		if src, readErr := os.ReadFile(rec.Path); readErr == nil {
+			g := navigation.ExtractFileGraph(rec.Path, rec.RelPath, src)
+			newSymbols = append(newSymbols, g.Symbols...)
+			newCalls = append(newCalls, g.Calls...)
+			newImports = append(newImports, g.Imports...)
+		}
 		if err := db.UpsertFile(rec); err != nil {
 			return stats, err
 		}
@@ -177,12 +193,28 @@ func buildLocked(root string, cfg config.Config, opts Options) (Stats, error) {
 	if err := db.InsertChunks(newChunks); err != nil {
 		return stats, err
 	}
+	if err := db.InsertSymbols(newSymbols); err != nil {
+		return stats, err
+	}
+	if err := db.InsertCalls(newCalls); err != nil {
+		return stats, err
+	}
+	if err := db.InsertImports(newImports); err != nil {
+		return stats, err
+	}
 
-	totalChunks, err := db.CountChunks()
+	stats.TotalChunks, err = db.CountChunks()
 	if err != nil {
 		return stats, err
 	}
-	stats.TotalChunks = totalChunks
+	stats.TotalSymbols, err = db.CountSymbols()
+	if err != nil {
+		return stats, err
+	}
+	stats.TotalCalls, err = db.CountCalls()
+	if err != nil {
+		return stats, err
+	}
 
 	// Persist index metadata for inspection.
 	writeState(paths.State, state{
@@ -191,6 +223,8 @@ func buildLocked(root string, cfg config.Config, opts Options) (Stats, error) {
 		IndexedAt:     time.Now().UTC().Format(time.RFC3339),
 		MaxMtime:      maxMtime(records),
 		ChunkCount:    stats.TotalChunks,
+		SymbolCount:   stats.TotalSymbols,
+		CallCount:     stats.TotalCalls,
 	})
 
 	return stats, nil

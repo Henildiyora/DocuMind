@@ -1,13 +1,11 @@
-// Package navigation implements --file code navigation: it resolves which symbol
-// a question is about within a given file (via pure-Go gotreesitter), then
-// traces that symbol's definition and usages across the whole project (via the
-// metadata store and keyword index). The answer is prose-first with line-scoped
-// citations; full files are never dumped.
+// Package navigation extracts symbols, call sites, and explicit named imports
+// using pure-Go gotreesitter, and links calls to definitions stored in SQLite
+// with "certain" or "likely" confidence labels.
 package navigation
 
 import (
-	"os"
-	"regexp"
+	"path"
+	"path/filepath"
 	"sort"
 	"strings"
 
@@ -16,344 +14,659 @@ import (
 	"github.com/odvcencio/gotreesitter"
 )
 
-// Symbol is a resolved code symbol within a file.
-type Symbol struct {
-	Name      string
-	Kind      string // function, method, class, type, parameter, ...
-	File      string // absolute path of the file it was found in
-	StartLine int
-	EndLine   int
+// Confidence labels attached to resolved call edges.
+const (
+	ConfidenceCertain = "certain"
+	ConfidenceLikely  = "likely"
+
+	// maxLikelyMatches caps ambiguous name-only linking: when more than this
+	// many definitions share a name, the call is left unlinked.
+	maxLikelyMatches = 5
+)
+
+// FileGraph bundles the symbols, call sites, and explicit named imports
+// extracted from a single source file.
+type FileGraph struct {
+	Symbols []store.SymbolRow
+	Calls   []store.CallRow
+	Imports []store.ImportRow
 }
 
-// definitionTypes maps AST node types to a symbol kind for definitions we can
-// navigate to in Python, Go, JavaScript, and TypeScript/TSX. Walked recursively
-// so methods inside classes are captured too.
-var definitionTypes = map[string]string{
-	"function_declaration":           "function",
-	"generator_function_declaration": "function",
-	"function_definition":            "function",
-	"method_declaration":             "method",
-	"method_definition":              "method",
-	"class_declaration":              "class",
-	"abstract_class_declaration":     "class",
-	"class_definition":               "class",
-	"interface_declaration":          "interface",
-	"enum_declaration":               "enum",
-	"type_declaration":               "type",
-	"type_alias_declaration":         "type",
+// LinkedCall pairs a call site with a resolved target symbol and confidence
+// label ("certain" or "likely").
+type LinkedCall struct {
+	Call       store.CallRow
+	Target     store.SymbolRow
+	Confidence string
 }
 
-// parameterListTypes are the node types that hold a callable's parameters.
-var parameterListTypes = map[string]bool{
-	"parameter_list":    true,
-	"formal_parameters": true,
-	"parameters":        true,
+// SymbolInfo holds the lookup result for `documind symbol <name>`.
+type SymbolInfo struct {
+	Definitions []store.SymbolRow
+	Callers     []LinkedCall
+	Callees     []LinkedCall
 }
 
-// ExtractSymbols parses a file with gotreesitter and returns its navigable
-// symbols (definitions and their parameters). Returns nil for unsupported
-// languages.
-func ExtractSymbols(absPath string) ([]Symbol, error) {
-	source, err := os.ReadFile(absPath)
-	if err != nil {
-		return nil, err
-	}
+// ExtractFileGraph parses source with gotreesitter for Python, Go, JavaScript
+// (including .jsx), and TypeScript (including .tsx), returning symbols
+// (including methods nested inside classes), call sites, and explicit named
+// imports. Unsupported file types return an empty FileGraph.
+func ExtractFileGraph(absPath, relPath string, source []byte) FileGraph {
 	lang, ok := chunker.GrammarForPath(absPath)
 	if !ok {
-		return nil, nil
+		return FileGraph{}
 	}
 	parser := gotreesitter.NewParser(lang)
 	tree, err := parser.Parse(source)
 	if err != nil || tree == nil {
-		return nil, err
+		return FileGraph{}
 	}
 	defer tree.Release()
 
-	// Walk the full AST recursively so nested methods and callable parameters
-	// are collected, deduplicating by symbol name and kind.
-	var symbols []Symbol
-	seen := map[string]bool{}
-	var walk func(n *gotreesitter.Node)
-	walk = func(n *gotreesitter.Node) {
+	root := tree.RootNode()
+	if root == nil {
+		return FileGraph{}
+	}
+
+	var g FileGraph
+	langLabel := chunker.DetectLanguage(absPath)
+	pkg := ""
+	if langLabel == "go" {
+		pkg = goPackageName(root, lang, source)
+	}
+
+	// Walk the AST carrying the enclosing symbol name, parent type/class, and
+	// (for Go methods) the receiver variable name so calls know their caller.
+	var walk func(n *gotreesitter.Node, curSymbol, curParent, curReceiver string)
+	walk = func(n *gotreesitter.Node, curSymbol, curParent, curReceiver string) {
 		if n == nil {
 			return
 		}
-		if kind, ok := definitionTypes[n.Type(lang)]; ok {
-			name := nameOf(n, lang, source)
-			if name != "" {
-				key := name + "|" + kind
-				if !seen[key] {
-					seen[key] = true
-					symbols = append(symbols, Symbol{
-						Name:      name,
-						Kind:      kind,
-						File:      absPath,
-						StartLine: int(n.StartPoint().Row) + 1,
-						EndLine:   int(n.EndPoint().Row) + 1,
+		nodeType := n.Type(lang)
+
+		// Extract explicit named imports for Python and JS/TS.
+		switch langLabel {
+		case "python":
+			if nodeType == "import_from_statement" {
+				extractPythonImports(n, lang, source, relPath, &g.Imports)
+				return
+			}
+		case "javascript", "typescript":
+			if nodeType == "import_statement" {
+				extractJSImports(n, lang, source, relPath, &g.Imports)
+				return
+			}
+		}
+
+		// Record declarations and push them as the active caller context while
+		// walking their body.
+		nextSymbol, nextParent, nextReceiver := curSymbol, curParent, curReceiver
+		switch langLabel {
+		case "go":
+			switch nodeType {
+			case "function_declaration":
+				if name := fieldText(n, "name", lang, source); name != "" {
+					g.Symbols = append(g.Symbols, store.SymbolRow{
+						Name: name, Kind: "function", RelPath: relPath,
+						StartLine: lineOf(n.StartPoint()), EndLine: endLineOf(n),
+						Pkg: pkg,
+					})
+					nextSymbol, nextParent, nextReceiver = name, "", ""
+				}
+			case "method_declaration":
+				name := fieldText(n, "name", lang, source)
+				recvVar, recvType := goReceiver(n, lang, source)
+				if name != "" {
+					g.Symbols = append(g.Symbols, store.SymbolRow{
+						Name: name, Kind: "method", RelPath: relPath,
+						StartLine: lineOf(n.StartPoint()), EndLine: endLineOf(n),
+						Parent: recvType, Pkg: pkg,
+					})
+					nextSymbol, nextParent, nextReceiver = name, recvType, recvVar
+				}
+			case "type_spec":
+				if name := fieldText(n, "name", lang, source); name != "" {
+					g.Symbols = append(g.Symbols, store.SymbolRow{
+						Name: name, Kind: "type", RelPath: relPath,
+						StartLine: lineOf(n.StartPoint()), EndLine: endLineOf(n),
+						Pkg: pkg,
+					})
+				}
+			case "call_expression":
+				if callee, recv := callTarget(n, lang, source, "selector_expression", "field", "operand"); callee != "" {
+					g.Calls = append(g.Calls, store.CallRow{
+						CallerSymbol: curSymbol, CallerParent: curParent, CallerReceiver: curReceiver,
+						CallerFile: relPath, CallerLine: lineOf(n.StartPoint()),
+						CalleeName: callee, CalleeReceiver: recv,
 					})
 				}
 			}
-			// Capture parameters of callables.
-			for _, p := range parametersOf(n, lang, source) {
-				key := p + "|parameter"
-				if !seen[key] {
-					seen[key] = true
-					symbols = append(symbols, Symbol{
-						Name:      p,
-						Kind:      "parameter",
-						File:      absPath,
-						StartLine: int(n.StartPoint().Row) + 1,
-						EndLine:   int(n.EndPoint().Row) + 1,
+
+		case "python":
+			switch nodeType {
+			case "class_definition":
+				if name := fieldText(n, "name", lang, source); name != "" {
+					g.Symbols = append(g.Symbols, store.SymbolRow{
+						Name: name, Kind: "class", RelPath: relPath,
+						StartLine: lineOf(n.StartPoint()), EndLine: endLineOf(n),
+						Parent: curParent,
+					})
+					nextSymbol, nextParent, nextReceiver = name, name, ""
+				}
+			case "function_definition":
+				if name := fieldText(n, "name", lang, source); name != "" {
+					kind := "function"
+					if curParent != "" {
+						kind = "method"
+					}
+					g.Symbols = append(g.Symbols, store.SymbolRow{
+						Name: name, Kind: kind, RelPath: relPath,
+						StartLine: lineOf(n.StartPoint()), EndLine: endLineOf(n),
+						Parent: curParent,
+					})
+					nextSymbol, nextParent, nextReceiver = name, curParent, ""
+				}
+			case "call":
+				if callee, recv := callTarget(n, lang, source, "attribute", "attribute", "object"); callee != "" {
+					g.Calls = append(g.Calls, store.CallRow{
+						CallerSymbol: curSymbol, CallerParent: curParent, CallerReceiver: curReceiver,
+						CallerFile: relPath, CallerLine: lineOf(n.StartPoint()),
+						CalleeName: callee, CalleeReceiver: recv,
+					})
+				}
+			}
+
+		case "javascript", "typescript":
+			switch nodeType {
+			case "class_declaration", "abstract_class_declaration":
+				if name := fieldText(n, "name", lang, source); name != "" {
+					g.Symbols = append(g.Symbols, store.SymbolRow{
+						Name: name, Kind: "class", RelPath: relPath,
+						StartLine: lineOf(n.StartPoint()), EndLine: endLineOf(n),
+						Parent: curParent,
+					})
+					nextSymbol, nextParent, nextReceiver = name, name, ""
+				}
+			case "interface_declaration":
+				if name := fieldText(n, "name", lang, source); name != "" {
+					g.Symbols = append(g.Symbols, store.SymbolRow{
+						Name: name, Kind: "interface", RelPath: relPath,
+						StartLine: lineOf(n.StartPoint()), EndLine: endLineOf(n),
+						Parent: curParent,
+					})
+					nextSymbol, nextParent, nextReceiver = name, name, ""
+				}
+			case "enum_declaration":
+				if name := fieldText(n, "name", lang, source); name != "" {
+					g.Symbols = append(g.Symbols, store.SymbolRow{
+						Name: name, Kind: "enum", RelPath: relPath,
+						StartLine: lineOf(n.StartPoint()), EndLine: endLineOf(n),
+						Parent: curParent,
+					})
+				}
+			case "type_alias_declaration":
+				if name := fieldText(n, "name", lang, source); name != "" {
+					g.Symbols = append(g.Symbols, store.SymbolRow{
+						Name: name, Kind: "type", RelPath: relPath,
+						StartLine: lineOf(n.StartPoint()), EndLine: endLineOf(n),
+						Parent: curParent,
+					})
+				}
+			case "function_declaration", "generator_function_declaration":
+				if name := fieldText(n, "name", lang, source); name != "" {
+					g.Symbols = append(g.Symbols, store.SymbolRow{
+						Name: name, Kind: "function", RelPath: relPath,
+						StartLine: lineOf(n.StartPoint()), EndLine: endLineOf(n),
+						Parent: curParent,
+					})
+					nextSymbol, nextParent, nextReceiver = name, curParent, ""
+				}
+			case "method_definition":
+				if name := fieldText(n, "name", lang, source); name != "" {
+					g.Symbols = append(g.Symbols, store.SymbolRow{
+						Name: name, Kind: "method", RelPath: relPath,
+						StartLine: lineOf(n.StartPoint()), EndLine: endLineOf(n),
+						Parent: curParent,
+					})
+					nextSymbol, nextParent, nextReceiver = name, curParent, ""
+				}
+			case "call_expression":
+				if callee, recv := callTarget(n, lang, source, "member_expression", "property", "object"); callee != "" {
+					g.Calls = append(g.Calls, store.CallRow{
+						CallerSymbol: curSymbol, CallerParent: curParent, CallerReceiver: curReceiver,
+						CallerFile: relPath, CallerLine: lineOf(n.StartPoint()),
+						CalleeName: callee, CalleeReceiver: recv,
 					})
 				}
 			}
 		}
-		count := n.NamedChildCount()
-		for i := 0; i < count; i++ {
-			walk(n.NamedChild(i))
+
+		for i := 0; i < n.NamedChildCount(); i++ {
+			walk(n.NamedChild(i), nextSymbol, nextParent, nextReceiver)
 		}
 	}
-	walk(tree.RootNode())
-	return symbols, nil
+
+	walk(root, "", "", "")
+	return g
 }
 
-// nameOf extracts a definition node's name via the grammar's "name" field,
-// falling back to the first identifier-like named child.
-func nameOf(n *gotreesitter.Node, lang *gotreesitter.Language, source []byte) string {
-	if named := n.ChildByFieldName("name", lang); named != nil {
-		return strings.TrimSpace(named.Text(source))
+// LinkCall resolves a call site against indexed project symbols and the
+// caller's explicit imports.
+//
+// Rules in priority order:
+//  1. "certain": explicitly imported by name matching a project file.
+//  2. "certain": self/cls/this or Go receiver call targeting a method on the
+//     caller's own parent type.
+//  3. "certain": definition in the same file.
+//  4. "certain": definition in the same Go package (same directory).
+//  5. "likely": name-only match across the project when 1..5 definitions match.
+//     If 0 or more than 5 match, no link is returned.
+func LinkCall(
+	call store.CallRow,
+	symbolsByName map[string][]store.SymbolRow,
+	callerImports []store.ImportRow,
+) []LinkedCall {
+	// Rule 1: explicit named import in the caller's file.
+	if call.CalleeReceiver == "" {
+		for _, imp := range callerImports {
+			if imp.LocalName != call.CalleeName {
+				continue
+			}
+			var matched []LinkedCall
+			for _, sym := range symbolsByName[imp.ImportedName] {
+				if importMatchesFile(call.CallerFile, imp.Source, sym.RelPath) {
+					matched = append(matched, LinkedCall{
+						Call: call, Target: sym, Confidence: ConfidenceCertain,
+					})
+				}
+			}
+			if len(matched) > 0 {
+				return matched
+			}
+			// Explicit import did not resolve to any project file; treat it as
+			// external code and do not guess a link by bare name.
+			return nil
+		}
 	}
-	count := n.NamedChildCount()
-	for i := 0; i < count; i++ {
+
+	candidates := symbolsByName[call.CalleeName]
+
+	// Rule 2: self/cls/this or Go receiver call to a method of the same type.
+	if call.CalleeReceiver != "" && call.CallerParent != "" && isSelfReceiver(call) {
+		var matched []LinkedCall
+		for _, sym := range candidates {
+			if sym.Parent != call.CallerParent {
+				continue
+			}
+			if sym.RelPath == call.CallerFile || isSameGoPackage(call.CallerFile, sym.RelPath) {
+				matched = append(matched, LinkedCall{
+					Call: call, Target: sym, Confidence: ConfidenceCertain,
+				})
+			}
+		}
+		if len(matched) > 0 {
+			return matched
+		}
+	}
+
+	// Rule 3: same file.
+	var sameFile []LinkedCall
+	for _, sym := range candidates {
+		if sym.RelPath == call.CallerFile {
+			sameFile = append(sameFile, LinkedCall{
+				Call: call, Target: sym, Confidence: ConfidenceCertain,
+			})
+		}
+	}
+	if len(sameFile) > 0 {
+		return sameFile
+	}
+
+	// Rule 4: same Go package (same directory of .go files).
+	if strings.HasSuffix(call.CallerFile, ".go") {
+		var samePkg []LinkedCall
+		for _, sym := range candidates {
+			if isSameGoPackage(call.CallerFile, sym.RelPath) {
+				samePkg = append(samePkg, LinkedCall{
+					Call: call, Target: sym, Confidence: ConfidenceCertain,
+				})
+			}
+		}
+		if len(samePkg) > 0 {
+			return samePkg
+		}
+	}
+
+	// Rule 5: name-only match ("likely"), capped at maxLikelyMatches.
+	if len(candidates) == 0 || len(candidates) > maxLikelyMatches {
+		return nil
+	}
+	out := make([]LinkedCall, 0, len(candidates))
+	for _, sym := range candidates {
+		out = append(out, LinkedCall{
+			Call: call, Target: sym, Confidence: ConfidenceLikely,
+		})
+	}
+	return out
+}
+
+// LookupSymbol queries SQLite for all definitions of name, every linked caller
+// pointing to them, and every linked callee called from inside their spans.
+func LookupSymbol(db *store.DB, name string) (SymbolInfo, error) {
+	allSymbols, err := db.AllSymbols()
+	if err != nil {
+		return SymbolInfo{}, err
+	}
+	allImports, err := db.AllImports()
+	if err != nil {
+		return SymbolInfo{}, err
+	}
+	allCalls, err := db.AllCalls()
+	if err != nil {
+		return SymbolInfo{}, err
+	}
+
+	symbolsByName := make(map[string][]store.SymbolRow)
+	for _, s := range allSymbols {
+		symbolsByName[s.Name] = append(symbolsByName[s.Name], s)
+	}
+	importsByFile := make(map[string][]store.ImportRow)
+	for _, imp := range allImports {
+		importsByFile[imp.RelPath] = append(importsByFile[imp.RelPath], imp)
+	}
+
+	defs := symbolsByName[name]
+	info := SymbolInfo{Definitions: defs}
+	if len(defs) == 0 {
+		return info, nil
+	}
+
+	// Index definitions of the requested symbol by location for quick matching.
+	defKeys := make(map[string]bool, len(defs))
+	for _, d := range defs {
+		defKeys[symKey(d)] = true
+	}
+
+	// Evaluate every call site once: collect calls targeting any definition of
+	// `name` as callers, and calls originating inside any definition of `name`
+	// as callees.
+	seenCaller := map[string]bool{}
+	seenCallee := map[string]bool{}
+	for _, call := range allCalls {
+		links := LinkCall(call, symbolsByName, importsByFile[call.CallerFile])
+		for _, link := range links {
+			if defKeys[symKey(link.Target)] {
+				key := link.Call.CallerFile + "|" + itoa(link.Call.CallerLine) + "|" + link.Call.CallerSymbol + "|" + link.Confidence
+				if !seenCaller[key] {
+					seenCaller[key] = true
+					info.Callers = append(info.Callers, link)
+				}
+			}
+			for _, d := range defs {
+				if call.CallerFile == d.RelPath &&
+					call.CallerSymbol == d.Name &&
+					call.CallerLine >= d.StartLine &&
+					call.CallerLine <= d.EndLine {
+					key := symKey(link.Target) + "|" + itoa(call.CallerLine) + "|" + link.Confidence
+					if !seenCallee[key] {
+						seenCallee[key] = true
+						info.Callees = append(info.Callees, link)
+					}
+					break
+				}
+			}
+		}
+	}
+
+	sort.Slice(info.Callers, func(i, j int) bool {
+		if info.Callers[i].Call.CallerFile != info.Callers[j].Call.CallerFile {
+			return info.Callers[i].Call.CallerFile < info.Callers[j].Call.CallerFile
+		}
+		return info.Callers[i].Call.CallerLine < info.Callers[j].Call.CallerLine
+	})
+	sort.Slice(info.Callees, func(i, j int) bool {
+		if info.Callees[i].Call.CallerLine != info.Callees[j].Call.CallerLine {
+			return info.Callees[i].Call.CallerLine < info.Callees[j].Call.CallerLine
+		}
+		return info.Callees[i].Target.RelPath < info.Callees[j].Target.RelPath
+	})
+	return info, nil
+}
+
+// isSelfReceiver reports whether a call's receiver targets the caller's own
+// class or Go receiver type.
+func isSelfReceiver(call store.CallRow) bool {
+	if call.CalleeReceiver == "self" || call.CalleeReceiver == "cls" || call.CalleeReceiver == "this" {
+		return true
+	}
+	return call.CallerReceiver != "" && call.CalleeReceiver == call.CallerReceiver
+}
+
+// isSameGoPackage reports whether two relative paths are Go files in the same
+// directory.
+func isSameGoPackage(a, b string) bool {
+	return strings.HasSuffix(a, ".go") && strings.HasSuffix(b, ".go") &&
+		filepath.Dir(a) == filepath.Dir(b)
+}
+
+// importMatchesFile reports whether an import source string from callerFile
+// resolves to targetRelPath inside the project.
+func importMatchesFile(callerFile, source, targetRelPath string) bool {
+	if source == "" {
+		return false
+	}
+	target := filepath.ToSlash(targetRelPath)
+	callerDir := path.Dir(filepath.ToSlash(callerFile))
+
+	// JS/TS relative import (./foo, ../bar).
+	if strings.HasPrefix(source, "./") || strings.HasPrefix(source, "../") {
+		base := path.Clean(path.Join(callerDir, source))
+		for _, cand := range []string{
+			base,
+			base + ".ts", base + ".tsx", base + ".js", base + ".jsx", base + ".mjs", base + ".cjs",
+			base + "/index.ts", base + "/index.tsx", base + "/index.js", base + "/index.jsx",
+		} {
+			if target == cand {
+				return true
+			}
+		}
+		return false
+	}
+
+	// Python relative import (.helpers, ..utils).
+	if strings.HasPrefix(source, ".") {
+		dots := 0
+		for dots < len(source) && source[dots] == '.' {
+			dots++
+		}
+		dir := callerDir
+		for i := 1; i < dots; i++ {
+			dir = path.Dir(dir)
+		}
+		mod := strings.ReplaceAll(source[dots:], ".", "/")
+		base := path.Clean(path.Join(dir, mod))
+		return target == base+".py" || target == base+"/__init__.py"
+	}
+
+	// Python absolute dotted import (e.g. "flask.helpers").
+	modPath := strings.ReplaceAll(source, ".", "/")
+	return target == modPath+".py" ||
+		target == modPath+"/__init__.py" ||
+		strings.HasSuffix(target, "/"+modPath+".py") ||
+		strings.HasSuffix(target, "/"+modPath+"/__init__.py")
+}
+
+// goPackageName reads the package identifier from a Go file's AST root.
+func goPackageName(root *gotreesitter.Node, lang *gotreesitter.Language, source []byte) string {
+	for i := 0; i < root.NamedChildCount(); i++ {
+		child := root.NamedChild(i)
+		if child != nil && child.Type(lang) == "package_clause" {
+			for j := 0; j < child.NamedChildCount(); j++ {
+				id := child.NamedChild(j)
+				if id != nil && id.Type(lang) == "package_identifier" {
+					return strings.TrimSpace(id.Text(source))
+				}
+			}
+		}
+	}
+	return ""
+}
+
+// goReceiver extracts the receiver variable name and base type name (without
+// pointer "*" or generic "[...]") from a Go method_declaration.
+func goReceiver(n *gotreesitter.Node, lang *gotreesitter.Language, source []byte) (recvVar, recvType string) {
+	recvList := n.ChildByFieldName("receiver", lang)
+	if recvList == nil {
+		return "", ""
+	}
+	for i := 0; i < recvList.NamedChildCount(); i++ {
+		param := recvList.NamedChild(i)
+		if param == nil || param.Type(lang) != "parameter_declaration" {
+			continue
+		}
+		if nameNode := param.ChildByFieldName("name", lang); nameNode != nil {
+			recvVar = strings.TrimSpace(nameNode.Text(source))
+		}
+		if typeNode := param.ChildByFieldName("type", lang); typeNode != nil {
+			t := strings.TrimSpace(typeNode.Text(source))
+			t = strings.TrimPrefix(t, "*")
+			if idx := strings.IndexByte(t, '['); idx >= 0 {
+				t = t[:idx]
+			}
+			recvType = t
+		}
+		break
+	}
+	return recvVar, recvType
+}
+
+// callTarget extracts (calleeName, receiver) from a call expression node across
+// Go, Python, and JS/TS using each grammar's member-access node and field names.
+func callTarget(n *gotreesitter.Node, lang *gotreesitter.Language, source []byte, memberType, memberField, objectField string) (string, string) {
+	fn := n.ChildByFieldName("function", lang)
+	if fn == nil {
+		return "", ""
+	}
+	switch fn.Type(lang) {
+	case "identifier":
+		return strings.TrimSpace(fn.Text(source)), ""
+	case memberType:
+		member := fieldText(fn, memberField, lang, source)
+		obj := fieldText(fn, objectField, lang, source)
+		return member, obj
+	}
+	return "", ""
+}
+
+// extractPythonImports records explicit symbols from a Python
+// `from <module> import <name> [as <alias>]` statement.
+func extractPythonImports(n *gotreesitter.Node, lang *gotreesitter.Language, source []byte, relPath string, out *[]store.ImportRow) {
+	mod := fieldText(n, "module_name", lang, source)
+	if mod == "" {
+		return
+	}
+	for i := 0; i < n.NamedChildCount(); i++ {
 		child := n.NamedChild(i)
 		if child == nil {
+			continue
+		}
+		if n.FieldNameForChild(i, lang) == "module_name" {
 			continue
 		}
 		switch child.Type(lang) {
-		case "identifier", "type_identifier", "field_identifier", "constant":
-			return strings.TrimSpace(child.Text(source))
-		}
-	}
-	return ""
-}
-
-// parametersOf collects parameter identifier names for a callable node.
-func parametersOf(n *gotreesitter.Node, lang *gotreesitter.Language, source []byte) []string {
-	var params []string
-	count := n.NamedChildCount()
-	for i := 0; i < count; i++ {
-		child := n.NamedChild(i)
-		if child == nil {
-			continue
-		}
-		if parameterListTypes[child.Type(lang)] {
-			collectIdentifiers(child, lang, source, &params)
-		}
-	}
-	return params
-}
-
-// collectIdentifiers gathers identifier tokens directly relevant to parameters,
-// avoiding type identifiers where possible by taking the first identifier in each
-// parameter subtree.
-func collectIdentifiers(n *gotreesitter.Node, lang *gotreesitter.Language, source []byte, out *[]string) {
-	count := n.NamedChildCount()
-	for i := 0; i < count; i++ {
-		child := n.NamedChild(i)
-		if child == nil {
-			continue
-		}
-		if id := firstIdentifier(child, lang, source); id != "" {
-			*out = append(*out, id)
-		}
-	}
-}
-
-// firstIdentifier finds the first parameter identifier inside a parameter
-// subtree, preferring the grammar's "name" or "pattern" field.
-func firstIdentifier(n *gotreesitter.Node, lang *gotreesitter.Language, source []byte) string {
-	if n.Type(lang) == "identifier" {
-		return strings.TrimSpace(n.Text(source))
-	}
-	// Prefer a "name"/"pattern" field when present.
-	for _, field := range []string{"name", "pattern"} {
-		if f := n.ChildByFieldName(field, lang); f != nil {
-			if f.Type(lang) == "identifier" {
-				return strings.TrimSpace(f.Text(source))
+		case "dotted_name":
+			name := strings.TrimSpace(child.Text(source))
+			if name != "" {
+				*out = append(*out, store.ImportRow{
+					RelPath: relPath, LocalName: name, ImportedName: name, Source: mod,
+				})
 			}
-		}
-	}
-	count := n.NamedChildCount()
-	for i := 0; i < count; i++ {
-		if id := firstIdentifier(n.NamedChild(i), lang, source); id != "" {
-			return id
-		}
-	}
-	return ""
-}
-
-// ResolveSymbol picks the symbol in a file that best matches the query. It
-// returns the single best match when confident, or a list of candidates (2+)
-// when the match is ambiguous, so the caller can ask a clarifying question.
-func ResolveSymbol(absPath, query string) (best *Symbol, candidates []Symbol, err error) {
-	symbols, err := ExtractSymbols(absPath)
-	if err != nil {
-		return nil, nil, err
-	}
-	if len(symbols) == 0 {
-		return nil, nil, nil
-	}
-	tokens := tokenize(query)
-
-	type scoredSym struct {
-		sym   Symbol
-		score int
-	}
-	var scored []scoredSym
-	for _, s := range symbols {
-		score := scoreSymbol(s.Name, tokens)
-		if score > 0 {
-			scored = append(scored, scoredSym{sym: s, score: score})
-		}
-	}
-	if len(scored) == 0 {
-		return nil, nil, nil
-	}
-	sort.SliceStable(scored, func(i, j int) bool { return scored[i].score > scored[j].score })
-
-	top := scored[0].score
-	var topSyms []Symbol
-	for _, s := range scored {
-		if s.score == top {
-			topSyms = append(topSyms, s.sym)
-		}
-	}
-	if len(topSyms) == 1 {
-		return &topSyms[0], nil, nil
-	}
-	return nil, topSyms, nil
-}
-
-// scoreSymbol scores a symbol name against query tokens using exact-token,
-// substring, and split-token overlap. No external fuzzy-match dependency.
-func scoreSymbol(name string, queryTokens []string) int {
-	lname := strings.ToLower(name)
-	best := 0
-	for _, t := range queryTokens {
-		switch {
-		case t == lname:
-			if best < 5 {
-				best = 5
-			}
-		case strings.Contains(lname, t) || strings.Contains(t, lname):
-			if best < 3 {
-				best = 3
-			}
-		}
-	}
-	// Split-identifier overlap (camelCase / snake_case) contributes a low score.
-	nameParts := splitIdentifier(name)
-	for _, np := range nameParts {
-		for _, t := range queryTokens {
-			if np == t && best < 2 {
-				best = 2
-			}
-		}
-	}
-	return best
-}
-
-// Usage is a place a symbol appears in the project.
-type Usage struct {
-	RelPath    string
-	StartLine  int
-	EndLine    int
-	Symbol     string
-	SymbolKind string
-	Text       string
-	IsDef      bool
-}
-
-// TraceUsages returns the symbol's definition chunks (matched by the stored
-// symbol column) plus other chunks that reference the identifier project-wide
-// (via SQLite FTS5 trigram search).
-func TraceUsages(db *store.DB, symbol Symbol, limit int) ([]Usage, error) {
-	if limit <= 0 {
-		limit = 12
-	}
-	// Definitions: chunks whose stored symbol matches (exact) across files.
-	all, err := db.AllChunks()
-	if err != nil {
-		return nil, err
-	}
-	var usages []Usage
-	defSeen := map[string]bool{}
-	for _, c := range all {
-		if strings.EqualFold(c.Symbol, symbol.Name) {
-			key := c.ChunkID
-			if !defSeen[key] {
-				defSeen[key] = true
-				usages = append(usages, Usage{
-					RelPath: c.RelPath, StartLine: c.StartLine, EndLine: c.EndLine,
-					Symbol: c.Symbol, SymbolKind: c.SymbolKind, Text: c.Text, IsDef: true,
+		case "aliased_import":
+			orig := fieldText(child, "name", lang, source)
+			alias := fieldText(child, "alias", lang, source)
+			if orig != "" && alias != "" {
+				*out = append(*out, store.ImportRow{
+					RelPath: relPath, LocalName: alias, ImportedName: orig, Source: mod,
 				})
 			}
 		}
 	}
-
-	// Usages: FTS5 search for the identifier, then keep chunks that actually
-	// mention it as a whole word.
-	matches, err := db.SearchFTS(symbol.Name, limit*3)
-	if err != nil {
-		return usages, err
-	}
-	wordRe := regexp.MustCompile(`\b` + regexp.QuoteMeta(symbol.Name) + `\b`)
-	for _, c := range matches {
-		if defSeen[c.ChunkID] {
-			continue
-		}
-		if !wordRe.MatchString(c.Text) {
-			continue
-		}
-		usages = append(usages, Usage{
-			RelPath: c.RelPath, StartLine: c.StartLine, EndLine: c.EndLine,
-			Symbol: c.Symbol, SymbolKind: c.SymbolKind, Text: c.Text, IsDef: false,
-		})
-		if len(usages) >= limit {
-			break
-		}
-	}
-	return usages, nil
 }
 
-var tokenRe = regexp.MustCompile(`[A-Za-z_][A-Za-z0-9_]+`)
-
-func tokenize(s string) []string {
-	var out []string
-	for _, m := range tokenRe.FindAllString(strings.ToLower(s), -1) {
-		out = append(out, m)
+// extractJSImports records explicit named imports from a JS/TS
+// `import { a, b as c } from "./mod"` statement.
+func extractJSImports(n *gotreesitter.Node, lang *gotreesitter.Language, source []byte, relPath string, out *[]store.ImportRow) {
+	rawSrc := fieldText(n, "source", lang, source)
+	mod := strings.Trim(rawSrc, `"'`)
+	if mod == "" {
+		return
 	}
-	return out
+	var walk func(node *gotreesitter.Node)
+	walk = func(node *gotreesitter.Node) {
+		if node == nil {
+			return
+		}
+		if node.Type(lang) == "import_specifier" {
+			orig := fieldText(node, "name", lang, source)
+			local := fieldText(node, "alias", lang, source)
+			if local == "" {
+				local = orig
+			}
+			if orig != "" && local != "" {
+				*out = append(*out, store.ImportRow{
+					RelPath: relPath, LocalName: local, ImportedName: orig, Source: mod,
+				})
+			}
+			return
+		}
+		for i := 0; i < node.NamedChildCount(); i++ {
+			walk(node.NamedChild(i))
+		}
+	}
+	walk(n)
 }
 
-// splitIdentifier breaks camelCase / snake_case / kebab-case into lowercase
-// parts for overlap scoring.
-func splitIdentifier(name string) []string {
-	var withUnderscores strings.Builder
-	for i, r := range name {
-		if i > 0 && r >= 'A' && r <= 'Z' {
-			withUnderscores.WriteByte('_')
-		}
-		withUnderscores.WriteRune(r)
+func fieldText(n *gotreesitter.Node, field string, lang *gotreesitter.Language, source []byte) string {
+	if child := n.ChildByFieldName(field, lang); child != nil {
+		return strings.TrimSpace(child.Text(source))
 	}
-	fields := strings.FieldsFunc(withUnderscores.String(), func(r rune) bool {
-		return r == '_' || r == '-' || r == ' '
-	})
-	var out []string
-	for _, f := range fields {
-		if f != "" {
-			out = append(out, strings.ToLower(f))
-		}
+	return ""
+}
+
+func lineOf(p gotreesitter.Point) int {
+	return int(p.Row) + 1
+}
+
+func endLineOf(n *gotreesitter.Node) int {
+	end := n.EndPoint()
+	if end.Column == 0 && end.Row > n.StartPoint().Row {
+		return int(end.Row)
 	}
-	return out
+	return int(end.Row) + 1
+}
+
+func symKey(s store.SymbolRow) string {
+	return s.RelPath + "|" + itoa(s.StartLine) + "|" + s.Name + "|" + s.Kind
+}
+
+func itoa(n int) string {
+	if n == 0 {
+		return "0"
+	}
+	var buf [20]byte
+	i := len(buf)
+	neg := n < 0
+	if neg {
+		n = -n
+	}
+	for n > 0 {
+		i--
+		buf[i] = byte('0' + n%10)
+		n /= 10
+	}
+	if neg {
+		i--
+		buf[i] = '-'
+	}
+	return string(buf[i:])
 }

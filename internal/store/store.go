@@ -1,6 +1,5 @@
-// Package store owns the per-project SQLite metadata database and its FTS5
-// trigram search index. It is the single source of truth for file records,
-// chunk text/metadata, and full-text keyword search.
+// Package store owns the per-project SQLite database: file records, chunks,
+// the FTS5 trigram search index, and the extracted symbol/call/import graph.
 package store
 
 import (
@@ -47,6 +46,51 @@ CREATE VIRTUAL TABLE IF NOT EXISTS chunks_fts USING fts5(
     content_rowid='rowid',
     tokenize='trigram'
 );
+
+-- Extracted declarations (functions, methods, classes, types) for call-graph
+-- navigation.
+CREATE TABLE IF NOT EXISTS symbols (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    name       TEXT NOT NULL,
+    kind       TEXT NOT NULL,
+    rel_path   TEXT NOT NULL,
+    start_line INTEGER NOT NULL,
+    end_line   INTEGER NOT NULL,
+    parent     TEXT NOT NULL DEFAULT '',
+    pkg        TEXT NOT NULL DEFAULT ''
+);
+
+CREATE INDEX IF NOT EXISTS idx_symbols_rel_path ON symbols(rel_path);
+CREATE INDEX IF NOT EXISTS idx_symbols_name ON symbols(name);
+
+-- Extracted call sites linked to definitions at query time so incremental
+-- file updates never leave stale cross-file edges behind.
+CREATE TABLE IF NOT EXISTS calls (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    caller_symbol   TEXT NOT NULL DEFAULT '',
+    caller_parent   TEXT NOT NULL DEFAULT '',
+    caller_receiver TEXT NOT NULL DEFAULT '',
+    caller_file     TEXT NOT NULL,
+    caller_line     INTEGER NOT NULL,
+    callee_name     TEXT NOT NULL,
+    callee_receiver TEXT NOT NULL DEFAULT ''
+);
+
+CREATE INDEX IF NOT EXISTS idx_calls_file ON calls(caller_file);
+CREATE INDEX IF NOT EXISTS idx_calls_callee ON calls(callee_name);
+CREATE INDEX IF NOT EXISTS idx_calls_caller ON calls(caller_symbol);
+
+-- Explicit named imports (Python from...import, JS/TS import { ... })
+-- used to mark cross-file calls as "certain".
+CREATE TABLE IF NOT EXISTS imports (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    rel_path      TEXT NOT NULL,
+    local_name    TEXT NOT NULL,
+    imported_name TEXT NOT NULL,
+    source        TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_imports_rel_path ON imports(rel_path);
 `
 
 // DB wraps the SQLite connection for a project.
@@ -72,6 +116,36 @@ type ChunkRow struct {
 type SearchRow struct {
 	ChunkRow
 	Score float64
+}
+
+// SymbolRow is a declared function, method, class, or type stored in SQLite.
+type SymbolRow struct {
+	Name      string
+	Kind      string
+	RelPath   string
+	StartLine int
+	EndLine   int
+	Parent    string
+	Pkg       string
+}
+
+// CallRow is a single call site extracted from a source file.
+type CallRow struct {
+	CallerSymbol   string
+	CallerParent   string
+	CallerReceiver string
+	CallerFile     string
+	CallerLine     int
+	CalleeName     string
+	CalleeReceiver string
+}
+
+// ImportRow is an explicit named import entry extracted from a source file.
+type ImportRow struct {
+	RelPath      string
+	LocalName    string
+	ImportedName string
+	Source       string
 }
 
 // Open opens (creating if needed) the SQLite database at path and ensures the
@@ -129,8 +203,8 @@ func (d *DB) UpsertFile(rec chunker.FileRecord) error {
 	return err
 }
 
-// DeleteFiles removes file, chunk, and FTS5 entries for the given rel_paths in
-// a single transaction so the full-text index stays in sync.
+// DeleteFiles removes file, chunk, FTS5, symbol, call, and import entries for
+// the given rel_paths in a single transaction so every index stays in sync.
 func (d *DB) DeleteFiles(relPaths []string) error {
 	if len(relPaths) == 0 {
 		return nil
@@ -151,6 +225,18 @@ func (d *DB) DeleteFiles(relPaths []string) error {
 			return err
 		}
 		if _, err := tx.Exec("DELETE FROM chunks WHERE rel_path = ?", rel); err != nil {
+			tx.Rollback()
+			return err
+		}
+		if _, err := tx.Exec("DELETE FROM symbols WHERE rel_path = ?", rel); err != nil {
+			tx.Rollback()
+			return err
+		}
+		if _, err := tx.Exec("DELETE FROM calls WHERE caller_file = ?", rel); err != nil {
+			tx.Rollback()
+			return err
+		}
+		if _, err := tx.Exec("DELETE FROM imports WHERE rel_path = ?", rel); err != nil {
 			tx.Rollback()
 			return err
 		}
@@ -239,6 +325,165 @@ func (d *DB) InsertChunks(chunks []chunker.Chunk) error {
 		}
 	}
 	return tx.Commit()
+}
+
+// InsertSymbols stores extracted symbols in a single transaction.
+func (d *DB) InsertSymbols(symbols []SymbolRow) error {
+	if len(symbols) == 0 {
+		return nil
+	}
+	tx, err := d.sql.Begin()
+	if err != nil {
+		return err
+	}
+	stmt, err := tx.Prepare(
+		"INSERT INTO symbols (name, kind, rel_path, start_line, end_line, parent, pkg) " +
+			"VALUES (?, ?, ?, ?, ?, ?, ?)",
+	)
+	if err != nil {
+		tx.Rollback()
+		return err
+	}
+	defer stmt.Close()
+	for _, s := range symbols {
+		if _, err := stmt.Exec(s.Name, s.Kind, s.RelPath, s.StartLine, s.EndLine, s.Parent, s.Pkg); err != nil {
+			tx.Rollback()
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+// InsertCalls stores extracted call sites in a single transaction.
+func (d *DB) InsertCalls(calls []CallRow) error {
+	if len(calls) == 0 {
+		return nil
+	}
+	tx, err := d.sql.Begin()
+	if err != nil {
+		return err
+	}
+	stmt, err := tx.Prepare(
+		"INSERT INTO calls (caller_symbol, caller_parent, caller_receiver, caller_file, caller_line, callee_name, callee_receiver) " +
+			"VALUES (?, ?, ?, ?, ?, ?, ?)",
+	)
+	if err != nil {
+		tx.Rollback()
+		return err
+	}
+	defer stmt.Close()
+	for _, c := range calls {
+		if _, err := stmt.Exec(
+			c.CallerSymbol, c.CallerParent, c.CallerReceiver,
+			c.CallerFile, c.CallerLine, c.CalleeName, c.CalleeReceiver,
+		); err != nil {
+			tx.Rollback()
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+// InsertImports stores explicit named imports in a single transaction.
+func (d *DB) InsertImports(imports []ImportRow) error {
+	if len(imports) == 0 {
+		return nil
+	}
+	tx, err := d.sql.Begin()
+	if err != nil {
+		return err
+	}
+	stmt, err := tx.Prepare(
+		"INSERT INTO imports (rel_path, local_name, imported_name, source) VALUES (?, ?, ?, ?)",
+	)
+	if err != nil {
+		tx.Rollback()
+		return err
+	}
+	defer stmt.Close()
+	for _, imp := range imports {
+		if _, err := stmt.Exec(imp.RelPath, imp.LocalName, imp.ImportedName, imp.Source); err != nil {
+			tx.Rollback()
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+// AllSymbols returns every stored symbol ordered by file and line.
+func (d *DB) AllSymbols() ([]SymbolRow, error) {
+	rows, err := d.sql.Query(
+		"SELECT name, kind, rel_path, start_line, end_line, parent, pkg FROM symbols ORDER BY rel_path, start_line",
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []SymbolRow
+	for rows.Next() {
+		var s SymbolRow
+		if err := rows.Scan(&s.Name, &s.Kind, &s.RelPath, &s.StartLine, &s.EndLine, &s.Parent, &s.Pkg); err != nil {
+			return nil, err
+		}
+		out = append(out, s)
+	}
+	return out, rows.Err()
+}
+
+// AllImports returns every stored explicit named import.
+func (d *DB) AllImports() ([]ImportRow, error) {
+	rows, err := d.sql.Query("SELECT rel_path, local_name, imported_name, source FROM imports")
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []ImportRow
+	for rows.Next() {
+		var imp ImportRow
+		if err := rows.Scan(&imp.RelPath, &imp.LocalName, &imp.ImportedName, &imp.Source); err != nil {
+			return nil, err
+		}
+		out = append(out, imp)
+	}
+	return out, rows.Err()
+}
+
+// AllCalls returns every stored call site ordered by file and line.
+func (d *DB) AllCalls() ([]CallRow, error) {
+	rows, err := d.sql.Query(
+		"SELECT caller_symbol, caller_parent, caller_receiver, caller_file, caller_line, callee_name, callee_receiver " +
+			"FROM calls ORDER BY caller_file, caller_line",
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []CallRow
+	for rows.Next() {
+		var c CallRow
+		if err := rows.Scan(
+			&c.CallerSymbol, &c.CallerParent, &c.CallerReceiver,
+			&c.CallerFile, &c.CallerLine, &c.CalleeName, &c.CalleeReceiver,
+		); err != nil {
+			return nil, err
+		}
+		out = append(out, c)
+	}
+	return out, rows.Err()
+}
+
+// CountSymbols returns the total number of stored symbols.
+func (d *DB) CountSymbols() (int, error) {
+	var n int
+	err := d.sql.QueryRow("SELECT COUNT(*) FROM symbols").Scan(&n)
+	return n, err
+}
+
+// CountCalls returns the total number of stored call sites.
+func (d *DB) CountCalls() (int, error) {
+	var n int
+	err := d.sql.QueryRow("SELECT COUNT(*) FROM calls").Scan(&n)
+	return n, err
 }
 
 // buildFTSQuery turns raw user text into a safe FTS5 MATCH expression using the
