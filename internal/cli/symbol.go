@@ -1,5 +1,5 @@
 // File symbol.go implements the `documind symbol <name>` command, displaying
-// a symbol's definitions, callers, and callees from the SQLite call graph.
+// each definition separately along with its own callers and callees.
 package cli
 
 import (
@@ -19,7 +19,7 @@ func newSymbolCmd() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "symbol <name>",
 		Short: "Show a symbol's definition, callers, and callees.",
-		Long:  "Look up a symbol in the SQLite call graph and print its definitions, callers, and callees with confidence labels (certain or likely).",
+		Long:  "Look up a symbol in the SQLite call graph and print each definition with its own callers and callees labeled certain or likely.",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			name := args[0]
@@ -42,49 +42,52 @@ func newSymbolCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			if len(info.Definitions) == 0 {
+			if len(info.Groups) == 0 {
 				cliui.Warn("No symbol named %q found.", name)
 				return nil
 			}
 
-			cliui.Info("%s", cliui.Bold("Definitions"))
-			for _, d := range info.Definitions {
+			for i, g := range info.Groups {
+				if i > 0 {
+					fmt.Fprintln(os.Stdout)
+				}
+				d := g.Definition
 				parent := ""
 				if d.Parent != "" {
 					parent = " " + cliui.Dim("("+d.Parent+")")
 				}
-				fmt.Fprintf(os.Stdout, "  %s %s%s — %s:%s\n",
+				fmt.Fprintf(os.Stdout, "%s %s%s — %s:%s\n",
 					cliui.Dim(d.Kind),
 					cliui.Bold(d.Name),
 					parent,
 					cliui.Green(d.RelPath),
 					cliui.Cyan(fmt.Sprintf("%d-%d", d.StartLine, d.EndLine)),
 				)
-			}
 
-			cliui.Info("%s (%d)", cliui.Bold("Callers"), len(info.Callers))
-			for _, c := range info.Callers {
-				caller := c.Call.CallerSymbol
-				if caller == "" {
-					caller = "<module>"
+				cliui.Info("  %s (%d)", cliui.Bold("Callers"), len(g.Callers))
+				for _, c := range g.Callers {
+					caller := c.Call.CallerSymbol
+					if caller == "" {
+						caller = "<module>"
+					}
+					fmt.Fprintf(os.Stdout, "    [%s] %s — %s:%s\n",
+						formatConfidence(c.Confidence),
+						caller,
+						cliui.Green(c.Call.CallerFile),
+						cliui.Cyan(fmt.Sprintf("%d", c.Call.CallerLine)),
+					)
 				}
-				fmt.Fprintf(os.Stdout, "  [%s] %s — %s:%s\n",
-					formatConfidence(c.Confidence),
-					caller,
-					cliui.Green(c.Call.CallerFile),
-					cliui.Cyan(fmt.Sprintf("%d", c.Call.CallerLine)),
-				)
-			}
 
-			cliui.Info("%s (%d)", cliui.Bold("Callees"), len(info.Callees))
-			for _, c := range info.Callees {
-				fmt.Fprintf(os.Stdout, "  [%s] %s — %s:%s %s\n",
-					formatConfidence(c.Confidence),
-					c.Target.Name,
-					cliui.Green(c.Target.RelPath),
-					cliui.Cyan(fmt.Sprintf("%d", c.Target.StartLine)),
-					cliui.Dim(fmt.Sprintf("(at %s:%d)", c.Call.CallerFile, c.Call.CallerLine)),
-				)
+				cliui.Info("  %s (%d)", cliui.Bold("Callees"), len(g.Callees))
+				for _, c := range g.Callees {
+					fmt.Fprintf(os.Stdout, "    [%s] %s — %s:%s %s\n",
+						formatConfidence(c.Confidence),
+						c.Target.Name,
+						cliui.Green(c.Target.RelPath),
+						cliui.Cyan(fmt.Sprintf("%d", c.Target.StartLine)),
+						cliui.Dim(fmt.Sprintf("(at %s:%d)", c.Call.CallerFile, c.Call.CallerLine)),
+					)
+				}
 			}
 			return nil
 		},

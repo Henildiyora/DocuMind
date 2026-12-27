@@ -8,6 +8,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/Henildiyora/DocuMind/internal/chunker"
@@ -170,6 +171,10 @@ func buildLocked(root string, cfg config.Config, opts Options) (Stats, error) {
 		return stats, err
 	}
 
+	// Read the Go module path once (if present) so package imports can be
+	// classified as in-project vs external.
+	goModule := readGoModulePath(root)
+
 	// Chunk and extract symbols/calls/imports for new or changed files.
 	var newChunks []chunker.Chunk
 	var newSymbols []store.SymbolRow
@@ -181,7 +186,7 @@ func buildLocked(root string, cfg config.Config, opts Options) (Stats, error) {
 		newChunks = append(newChunks, chunks...)
 
 		if src, readErr := os.ReadFile(rec.Path); readErr == nil {
-			g := navigation.ExtractFileGraph(rec.Path, rec.RelPath, src)
+			g := navigation.ExtractFileGraph(rec.Path, rec.RelPath, src, goModule)
 			newSymbols = append(newSymbols, g.Symbols...)
 			newCalls = append(newCalls, g.Calls...)
 			newImports = append(newImports, g.Imports...)
@@ -228,6 +233,21 @@ func buildLocked(root string, cfg config.Config, opts Options) (Stats, error) {
 	})
 
 	return stats, nil
+}
+
+// readGoModulePath returns the module path declared in <root>/go.mod, or "".
+func readGoModulePath(root string) string {
+	data, err := os.ReadFile(filepath.Join(root, "go.mod"))
+	if err != nil {
+		return ""
+	}
+	for _, line := range strings.Split(string(data), "\n") {
+		fields := strings.Fields(strings.TrimSpace(line))
+		if len(fields) >= 2 && fields[0] == "module" {
+			return fields[1]
+		}
+	}
+	return ""
 }
 
 func relPaths(records []chunker.FileRecord) []string {

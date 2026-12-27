@@ -6,10 +6,9 @@ import (
 	"github.com/Henildiyora/DocuMind/internal/store"
 )
 
-// TestLinkCall verifies the certainty rules for linking calls to definitions:
-// explicit import, self/this/receiver method, same file, same Go package,
-// bounded name-only fallback ("likely"), >5 matches unlinked, and external
-// unlinked.
+// TestLinkCall verifies the certainty rules for linking calls to definitions,
+// including receiver isolation, imported project packages, one-level Python
+// __init__.py re-exports, and the three regression cases found in Task 7.
 func TestLinkCall(t *testing.T) {
 	symbols := map[string][]store.SymbolRow{
 		"localFn": {
@@ -23,6 +22,9 @@ func TestLinkCall(t *testing.T) {
 		"impFn": {
 			{Name: "impFn", Kind: "function", RelPath: "src/helpers.py", StartLine: 10},
 			{Name: "impFn", Kind: "function", RelPath: "other/helpers.py", StartLine: 10},
+		},
+		"reexpFn": {
+			{Name: "reexpFn", Kind: "function", RelPath: "src/pkg/helpers.py", StartLine: 12},
 		},
 		"run": {
 			{Name: "run", Kind: "method", RelPath: "src/app.py", StartLine: 20, Parent: "App"},
@@ -39,12 +41,41 @@ func TestLinkCall(t *testing.T) {
 			{Name: "many", Kind: "function", RelPath: "f5.py", StartLine: 1},
 			{Name: "many", Kind: "function", RelPath: "f6.py", StartLine: 1},
 		},
+		// Task 7 regression symbols:
+		"url_for": {
+			{Name: "url_for", Kind: "function", RelPath: "src/flask/helpers.py", StartLine: 200},
+			{Name: "url_for", Kind: "method", RelPath: "src/flask/app.py", StartLine: 1145, Parent: "Flask"},
+		},
+		"update": {
+			{Name: "update", Kind: "function", RelPath: "examples/blog.py", StartLine: 88},
+		},
+		"Default": {
+			{Name: "Default", Kind: "function", RelPath: "gin.go", StartLine: 286},
+			{Name: "Default", Kind: "function", RelPath: "binding/binding.go", StartLine: 95},
+		},
+	}
+
+	imports := map[string][]store.ImportRow{
+		"src/app.py": {
+			{RelPath: "src/app.py", LocalName: "impFn", ImportedName: "impFn", Source: ".helpers"},
+		},
+		"src/ext.py": {
+			{RelPath: "src/ext.py", LocalName: "uniq", ImportedName: "uniq", Source: "external_pkg"},
+		},
+		"src/pkg/__init__.py": {
+			{RelPath: "src/pkg/__init__.py", LocalName: "reexpFn", ImportedName: "reexpFn", Source: ".helpers"},
+		},
+		"src/user.py": {
+			{RelPath: "src/user.py", LocalName: "reexpFn", ImportedName: "reexpFn", Source: "pkg"},
+		},
+		"context.go": {
+			{RelPath: "context.go", LocalName: "binding", ImportedName: "*", Source: "go:binding"},
+		},
 	}
 
 	tests := []struct {
 		name      string
 		call      store.CallRow
-		imports   []store.ImportRow
 		wantCount int
 		wantLabel string
 		wantFile  string
@@ -60,19 +91,18 @@ func TestLinkCall(t *testing.T) {
 			wantCount: 1, wantLabel: ConfidenceCertain, wantFile: "pkg/sibling.go",
 		},
 		{
-			name: "explicitly imported by name is certain",
-			call: store.CallRow{CallerFile: "src/app.py", CalleeName: "impFn"},
-			imports: []store.ImportRow{
-				{RelPath: "src/app.py", LocalName: "impFn", ImportedName: "impFn", Source: ".helpers"},
-			},
+			name:      "explicitly imported by name is certain",
+			call:      store.CallRow{CallerFile: "src/app.py", CalleeName: "impFn"},
 			wantCount: 1, wantLabel: ConfidenceCertain, wantFile: "src/helpers.py",
 		},
 		{
-			name: "explicit import from external package is unlinked",
-			call: store.CallRow{CallerFile: "src/app.py", CalleeName: "uniq"},
-			imports: []store.ImportRow{
-				{RelPath: "src/app.py", LocalName: "uniq", ImportedName: "uniq", Source: "external_pkg"},
-			},
+			name:      "python __init__.py re-export one level is certain",
+			call:      store.CallRow{CallerFile: "src/user.py", CalleeName: "reexpFn"},
+			wantCount: 1, wantLabel: ConfidenceCertain, wantFile: "src/pkg/helpers.py",
+		},
+		{
+			name:      "explicit import from external package is unlinked",
+			call:      store.CallRow{CallerFile: "src/ext.py", CalleeName: "uniq"},
 			wantCount: 0,
 		},
 		{
@@ -95,11 +125,27 @@ func TestLinkCall(t *testing.T) {
 			call:      store.CallRow{CallerFile: "src/app.py", CalleeName: "doesNotExist"},
 			wantCount: 0,
 		},
+		// Task 7 regression cases:
+		{
+			name:      "arbitrary receiver skips same-file function and links method as likely",
+			call:      store.CallRow{CallerFile: "src/flask/helpers.py", CallerSymbol: "url_for", CalleeReceiver: "current_app", CalleeName: "url_for"},
+			wantCount: 1, wantLabel: ConfidenceLikely, wantFile: "src/flask/app.py",
+		},
+		{
+			name:      "arbitrary receiver does not link to plain function",
+			call:      store.CallRow{CallerFile: "src/flask/app.py", CallerParent: "Flask", CalleeReceiver: "values", CalleeName: "update"},
+			wantCount: 0,
+		},
+		{
+			name:      "imported Go package call resolves to imported package as certain",
+			call:      store.CallRow{CallerFile: "context.go", CallerParent: "Context", CallerReceiver: "c", CalleeReceiver: "binding", CalleeName: "Default"},
+			wantCount: 1, wantLabel: ConfidenceCertain, wantFile: "binding/binding.go",
+		},
 	}
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			got := LinkCall(tc.call, symbols, tc.imports)
+			got := LinkCall(tc.call, symbols, imports)
 			if len(got) != tc.wantCount {
 				t.Fatalf("len(LinkCall) = %d, want %d (got=%+v)", len(got), tc.wantCount, got)
 			}

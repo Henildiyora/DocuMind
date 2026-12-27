@@ -1,6 +1,11 @@
-// Package navigation extracts symbols, call sites, and explicit named imports
-// using pure-Go gotreesitter, and links calls to definitions stored in SQLite
-// with "certain" or "likely" confidence labels.
+// Package navigation extracts symbols, call sites, and imports using pure-Go
+// gotreesitter, and links calls to definitions stored in SQLite with "certain"
+// or "likely" confidence labels.
+//
+// Linking prioritizes precision for "certain" links: receiver-qualified calls
+// (x.name()) never fall back to same-file or same-package rules unless x is
+// self/cls/this, the Go method receiver, or an imported project module/package.
+// Python re-exports through __init__.py are followed one level.
 package navigation
 
 import (
@@ -22,10 +27,14 @@ const (
 	// maxLikelyMatches caps ambiguous name-only linking: when more than this
 	// many definitions share a name, the call is left unlinked.
 	maxLikelyMatches = 5
+
+	// moduleImportMarker marks an ImportRow as a module/package/namespace import
+	// (e.g. Go `import "pkg/sub"`, Python `import mod`, JS `import * as ns`).
+	moduleImportMarker = "*"
 )
 
-// FileGraph bundles the symbols, call sites, and explicit named imports
-// extracted from a single source file.
+// FileGraph bundles the symbols, call sites, and imports extracted from a
+// single source file.
 type FileGraph struct {
 	Symbols []store.SymbolRow
 	Calls   []store.CallRow
@@ -40,18 +49,26 @@ type LinkedCall struct {
 	Confidence string
 }
 
-// SymbolInfo holds the lookup result for `documind symbol <name>`.
+// DefGraph holds callers and callees for a single symbol definition so
+// same-named definitions are never merged together.
+type DefGraph struct {
+	Definition store.SymbolRow
+	Callers    []LinkedCall
+	Callees    []LinkedCall
+}
+
+// SymbolInfo holds per-definition results for `documind symbol <name>`.
 type SymbolInfo struct {
-	Definitions []store.SymbolRow
-	Callers     []LinkedCall
-	Callees     []LinkedCall
+	Groups []DefGraph
 }
 
 // ExtractFileGraph parses source with gotreesitter for Python, Go, JavaScript
 // (including .jsx), and TypeScript (including .tsx), returning symbols
-// (including methods nested inside classes), call sites, and explicit named
-// imports. Unsupported file types return an empty FileGraph.
-func ExtractFileGraph(absPath, relPath string, source []byte) FileGraph {
+// (including methods nested inside classes), call sites, and imports.
+// goModule is the module path from go.mod (empty if absent) used to distinguish
+// in-project Go imports from external packages. Unsupported file types return
+// an empty FileGraph.
+func ExtractFileGraph(absPath, relPath string, source []byte, goModule string) FileGraph {
 	lang, ok := chunker.GrammarForPath(absPath)
 	if !ok {
 		return FileGraph{}
@@ -84,11 +101,20 @@ func ExtractFileGraph(absPath, relPath string, source []byte) FileGraph {
 		}
 		nodeType := n.Type(lang)
 
-		// Extract explicit named imports for Python and JS/TS.
+		// Extract explicit named and module/package imports.
 		switch langLabel {
 		case "python":
 			if nodeType == "import_from_statement" {
-				extractPythonImports(n, lang, source, relPath, &g.Imports)
+				extractPythonFromImports(n, lang, source, relPath, &g.Imports)
+				return
+			}
+			if nodeType == "import_statement" {
+				extractPythonModuleImports(n, lang, source, relPath, &g.Imports)
+				return
+			}
+		case "go":
+			if nodeType == "import_spec" {
+				extractGoImport(n, lang, source, relPath, goModule, &g.Imports)
 				return
 			}
 		case "javascript", "typescript":
@@ -250,31 +276,38 @@ func ExtractFileGraph(absPath, relPath string, source []byte) FileGraph {
 	return g
 }
 
-// LinkCall resolves a call site against indexed project symbols and the
-// caller's explicit imports.
+// LinkCall resolves a call site against indexed project symbols and imports.
 //
-// Rules in priority order:
-//  1. "certain": explicitly imported by name matching a project file.
-//  2. "certain": self/cls/this or Go receiver call targeting a method on the
-//     caller's own parent type.
-//  3. "certain": definition in the same file.
-//  4. "certain": definition in the same Go package (same directory).
-//  5. "likely": name-only match across the project when 1..5 definitions match.
-//     If 0 or more than 5 match, no link is returned.
+// For receiver-qualified calls (x.name()):
+//   - If x is self/cls/this or the enclosing Go method receiver, match methods
+//     on the caller's parent type as "certain".
+//   - If x is an imported module/package in the project, link only to
+//     definitions there as "certain" (or unlinked if external).
+//   - Otherwise, never use same-file/same-package rules; link only to methods
+//     named `name` as "likely" (up to 5 matches).
+//
+// For bare calls (name()):
+//   - Explicit named imports resolve directly (and one level through Python
+//     __init__.py re-exports) as "certain", or unlinked if external.
+//   - Same-file and same-Go-package matches are "certain".
+//   - Otherwise, name-only matches (1..5) are "likely"; 0 or >5 are unlinked.
 func LinkCall(
 	call store.CallRow,
 	symbolsByName map[string][]store.SymbolRow,
-	callerImports []store.ImportRow,
+	importsByFile map[string][]store.ImportRow,
 ) []LinkedCall {
-	// Rule 1: explicit named import in the caller's file.
-	if call.CalleeReceiver == "" {
-		for _, imp := range callerImports {
-			if imp.LocalName != call.CalleeName {
-				continue
-			}
+	callerImports := importsByFile[call.CallerFile]
+
+	// Branch A: receiver-qualified call (x.name()).
+	if call.CalleeReceiver != "" {
+		// Rule A1: self/cls/this or Go method receiver on the caller's type.
+		if call.CallerParent != "" && isSelfReceiver(call) {
 			var matched []LinkedCall
-			for _, sym := range symbolsByName[imp.ImportedName] {
-				if importMatchesFile(call.CallerFile, imp.Source, sym.RelPath) {
+			for _, sym := range symbolsByName[call.CalleeName] {
+				if sym.Parent != call.CallerParent {
+					continue
+				}
+				if sym.RelPath == call.CallerFile || isSameGoPackage(call.CallerFile, sym.RelPath) {
 					matched = append(matched, LinkedCall{
 						Call: call, Target: sym, Confidence: ConfidenceCertain,
 					})
@@ -283,75 +316,142 @@ func LinkCall(
 			if len(matched) > 0 {
 				return matched
 			}
-			// Explicit import did not resolve to any project file; treat it as
-			// external code and do not guess a link by bare name.
+		}
+
+		// Rule A2: imported module/package/namespace (e.g. binding.Default).
+		for _, imp := range callerImports {
+			if imp.ImportedName != moduleImportMarker || imp.LocalName != call.CalleeReceiver {
+				continue
+			}
+			if strings.HasPrefix(imp.Source, "ext:") {
+				return nil
+			}
+			if strings.HasPrefix(imp.Source, "go:") {
+				goDir := strings.TrimPrefix(imp.Source, "go:")
+				var matched []LinkedCall
+				for _, sym := range symbolsByName[call.CalleeName] {
+					if strings.HasSuffix(sym.RelPath, ".go") && path.Dir(filepath.ToSlash(sym.RelPath)) == goDir {
+						matched = append(matched, LinkedCall{
+							Call: call, Target: sym, Confidence: ConfidenceCertain,
+						})
+					}
+				}
+				if len(matched) > 0 {
+					return matched
+				}
+				return nil
+			}
+			targets := resolveImportedSymbol(call.CallerFile, imp.Source, call.CalleeName, symbolsByName, importsByFile)
+			if len(targets) > 0 {
+				return makeLinks(call, targets, ConfidenceCertain)
+			}
 			return nil
 		}
+
+		// Rule A3: arbitrary receiver — only link to methods (never plain
+		// functions), labeled "likely", subject to the 5-match limit.
+		var methods []store.SymbolRow
+		for _, sym := range symbolsByName[call.CalleeName] {
+			if sym.Kind == "method" {
+				methods = append(methods, sym)
+			}
+		}
+		if len(methods) == 0 || len(methods) > maxLikelyMatches {
+			return nil
+		}
+		return makeLinks(call, methods, ConfidenceLikely)
+	}
+
+	// Branch B: bare call (name()).
+	// Rule B1: explicit named import (following Python __init__.py one level).
+	for _, imp := range callerImports {
+		if imp.ImportedName == moduleImportMarker || imp.LocalName != call.CalleeName {
+			continue
+		}
+		targets := resolveImportedSymbol(call.CallerFile, imp.Source, imp.ImportedName, symbolsByName, importsByFile)
+		if len(targets) > 0 {
+			return makeLinks(call, targets, ConfidenceCertain)
+		}
+		// Explicit import did not resolve to any project file; treat as external.
+		return nil
 	}
 
 	candidates := symbolsByName[call.CalleeName]
 
-	// Rule 2: self/cls/this or Go receiver call to a method of the same type.
-	if call.CalleeReceiver != "" && call.CallerParent != "" && isSelfReceiver(call) {
-		var matched []LinkedCall
-		for _, sym := range candidates {
-			if sym.Parent != call.CallerParent {
-				continue
-			}
-			if sym.RelPath == call.CallerFile || isSameGoPackage(call.CallerFile, sym.RelPath) {
-				matched = append(matched, LinkedCall{
-					Call: call, Target: sym, Confidence: ConfidenceCertain,
-				})
-			}
-		}
-		if len(matched) > 0 {
-			return matched
-		}
-	}
-
-	// Rule 3: same file.
-	var sameFile []LinkedCall
+	// Rule B2: same file.
+	var sameFile []store.SymbolRow
 	for _, sym := range candidates {
 		if sym.RelPath == call.CallerFile {
-			sameFile = append(sameFile, LinkedCall{
-				Call: call, Target: sym, Confidence: ConfidenceCertain,
-			})
+			sameFile = append(sameFile, sym)
 		}
 	}
 	if len(sameFile) > 0 {
-		return sameFile
+		return makeLinks(call, sameFile, ConfidenceCertain)
 	}
 
-	// Rule 4: same Go package (same directory of .go files).
+	// Rule B3: same Go package (same directory of .go files).
 	if strings.HasSuffix(call.CallerFile, ".go") {
-		var samePkg []LinkedCall
+		var samePkg []store.SymbolRow
 		for _, sym := range candidates {
 			if isSameGoPackage(call.CallerFile, sym.RelPath) {
-				samePkg = append(samePkg, LinkedCall{
-					Call: call, Target: sym, Confidence: ConfidenceCertain,
-				})
+				samePkg = append(samePkg, sym)
 			}
 		}
 		if len(samePkg) > 0 {
-			return samePkg
+			return makeLinks(call, samePkg, ConfidenceCertain)
 		}
 	}
 
-	// Rule 5: name-only match ("likely"), capped at maxLikelyMatches.
+	// Rule B4: name-only match ("likely"), capped at maxLikelyMatches.
 	if len(candidates) == 0 || len(candidates) > maxLikelyMatches {
 		return nil
 	}
-	out := make([]LinkedCall, 0, len(candidates))
-	for _, sym := range candidates {
-		out = append(out, LinkedCall{
-			Call: call, Target: sym, Confidence: ConfidenceLikely,
-		})
-	}
-	return out
+	return makeLinks(call, candidates, ConfidenceLikely)
 }
 
-// LookupSymbol queries SQLite for all definitions of name, every linked caller
-// pointing to them, and every linked callee called from inside their spans.
+// resolveImportedSymbol finds definitions of symName in files matching source
+// from callerFile. If no direct match is found and source resolves to a Python
+// __init__.py file, it follows re-exports in that __init__.py exactly one level.
+func resolveImportedSymbol(
+	callerFile, source, symName string,
+	symbolsByName map[string][]store.SymbolRow,
+	importsByFile map[string][]store.ImportRow,
+) []store.SymbolRow {
+	var direct []store.SymbolRow
+	for _, sym := range symbolsByName[symName] {
+		if importMatchesFile(callerFile, source, sym.RelPath) {
+			direct = append(direct, sym)
+		}
+	}
+	if len(direct) > 0 {
+		return direct
+	}
+
+	// Follow Python __init__.py re-exports exactly one level.
+	var reexported []store.SymbolRow
+	for initFile, initImports := range importsByFile {
+		if initFile != "__init__.py" && !strings.HasSuffix(initFile, "/__init__.py") {
+			continue
+		}
+		if !importMatchesFile(callerFile, source, initFile) {
+			continue
+		}
+		for _, reexp := range initImports {
+			if reexp.ImportedName == moduleImportMarker || reexp.LocalName != symName {
+				continue
+			}
+			for _, sym := range symbolsByName[reexp.ImportedName] {
+				if importMatchesFile(initFile, reexp.Source, sym.RelPath) {
+					reexported = append(reexported, sym)
+				}
+			}
+		}
+	}
+	return reexported
+}
+
+// LookupSymbol returns a separate DefGraph (callers and callees) for each
+// definition named `name` so same-named definitions are never merged together.
 func LookupSymbol(db *store.DB, name string) (SymbolInfo, error) {
 	allSymbols, err := db.AllSymbols()
 	if err != nil {
@@ -376,41 +476,42 @@ func LookupSymbol(db *store.DB, name string) (SymbolInfo, error) {
 	}
 
 	defs := symbolsByName[name]
-	info := SymbolInfo{Definitions: defs}
 	if len(defs) == 0 {
-		return info, nil
+		return SymbolInfo{}, nil
 	}
 
-	// Index definitions of the requested symbol by location for quick matching.
-	defKeys := make(map[string]bool, len(defs))
-	for _, d := range defs {
-		defKeys[symKey(d)] = true
+	groups := make([]DefGraph, len(defs))
+	groupByKey := make(map[string]int, len(defs))
+	seenCaller := make([]map[string]bool, len(defs))
+	seenCallee := make([]map[string]bool, len(defs))
+	for i, d := range defs {
+		groups[i] = DefGraph{Definition: d}
+		groupByKey[symKey(d)] = i
+		seenCaller[i] = map[string]bool{}
+		seenCallee[i] = map[string]bool{}
 	}
 
-	// Evaluate every call site once: collect calls targeting any definition of
-	// `name` as callers, and calls originating inside any definition of `name`
-	// as callees.
-	seenCaller := map[string]bool{}
-	seenCallee := map[string]bool{}
+	// Evaluate every call site once and attach it to the specific definition
+	// group(s) it targets or originates from.
 	for _, call := range allCalls {
-		links := LinkCall(call, symbolsByName, importsByFile[call.CallerFile])
+		links := LinkCall(call, symbolsByName, importsByFile)
 		for _, link := range links {
-			if defKeys[symKey(link.Target)] {
+			if idx, ok := groupByKey[symKey(link.Target)]; ok {
 				key := link.Call.CallerFile + "|" + itoa(link.Call.CallerLine) + "|" + link.Call.CallerSymbol + "|" + link.Confidence
-				if !seenCaller[key] {
-					seenCaller[key] = true
-					info.Callers = append(info.Callers, link)
+				if !seenCaller[idx][key] {
+					seenCaller[idx][key] = true
+					groups[idx].Callers = append(groups[idx].Callers, link)
 				}
 			}
-			for _, d := range defs {
+			for idx, d := range defs {
 				if call.CallerFile == d.RelPath &&
 					call.CallerSymbol == d.Name &&
 					call.CallerLine >= d.StartLine &&
 					call.CallerLine <= d.EndLine {
 					key := symKey(link.Target) + "|" + itoa(call.CallerLine) + "|" + link.Confidence
-					if !seenCallee[key] {
-						seenCallee[key] = true
-						info.Callees = append(info.Callees, link)
+					if !seenCallee[idx][key] {
+						seenCallee[idx][key] = true
+						groups[idx].Callees = append(groups[idx].Callees, link)
 					}
 					break
 				}
@@ -418,19 +519,29 @@ func LookupSymbol(db *store.DB, name string) (SymbolInfo, error) {
 		}
 	}
 
-	sort.Slice(info.Callers, func(i, j int) bool {
-		if info.Callers[i].Call.CallerFile != info.Callers[j].Call.CallerFile {
-			return info.Callers[i].Call.CallerFile < info.Callers[j].Call.CallerFile
-		}
-		return info.Callers[i].Call.CallerLine < info.Callers[j].Call.CallerLine
-	})
-	sort.Slice(info.Callees, func(i, j int) bool {
-		if info.Callees[i].Call.CallerLine != info.Callees[j].Call.CallerLine {
-			return info.Callees[i].Call.CallerLine < info.Callees[j].Call.CallerLine
-		}
-		return info.Callees[i].Target.RelPath < info.Callees[j].Target.RelPath
-	})
-	return info, nil
+	for i := range groups {
+		sort.Slice(groups[i].Callers, func(a, b int) bool {
+			if groups[i].Callers[a].Call.CallerFile != groups[i].Callers[b].Call.CallerFile {
+				return groups[i].Callers[a].Call.CallerFile < groups[i].Callers[b].Call.CallerFile
+			}
+			return groups[i].Callers[a].Call.CallerLine < groups[i].Callers[b].Call.CallerLine
+		})
+		sort.Slice(groups[i].Callees, func(a, b int) bool {
+			if groups[i].Callees[a].Call.CallerLine != groups[i].Callees[b].Call.CallerLine {
+				return groups[i].Callees[a].Call.CallerLine < groups[i].Callees[b].Call.CallerLine
+			}
+			return groups[i].Callees[a].Target.RelPath < groups[i].Callees[b].Target.RelPath
+		})
+	}
+	return SymbolInfo{Groups: groups}, nil
+}
+
+func makeLinks(call store.CallRow, targets []store.SymbolRow, confidence string) []LinkedCall {
+	out := make([]LinkedCall, 0, len(targets))
+	for _, sym := range targets {
+		out = append(out, LinkedCall{Call: call, Target: sym, Confidence: confidence})
+	}
+	return out
 }
 
 // isSelfReceiver reports whether a call's receiver targets the caller's own
@@ -473,7 +584,7 @@ func importMatchesFile(callerFile, source, targetRelPath string) bool {
 		return false
 	}
 
-	// Python relative import (.helpers, ..utils).
+	// Python relative import (.helpers, ..utils, or bare .).
 	if strings.HasPrefix(source, ".") {
 		dots := 0
 		for dots < len(source) && source[dots] == '.' {
@@ -488,7 +599,7 @@ func importMatchesFile(callerFile, source, targetRelPath string) bool {
 		return target == base+".py" || target == base+"/__init__.py"
 	}
 
-	// Python absolute dotted import (e.g. "flask.helpers").
+	// Python absolute dotted import (e.g. "flask", "flask.helpers").
 	modPath := strings.ReplaceAll(source, ".", "/")
 	return target == modPath+".py" ||
 		target == modPath+"/__init__.py" ||
@@ -558,16 +669,17 @@ func callTarget(n *gotreesitter.Node, lang *gotreesitter.Language, source []byte
 	return "", ""
 }
 
-// extractPythonImports records explicit symbols from a Python
-// `from <module> import <name> [as <alias>]` statement.
-func extractPythonImports(n *gotreesitter.Node, lang *gotreesitter.Language, source []byte, relPath string, out *[]store.ImportRow) {
+// extractPythonFromImports records explicit symbols from a Python
+// `from <module> import <name> [as <alias>]` statement. It iterates all
+// children (not NamedChild) so FieldNameForChild matches the correct index.
+func extractPythonFromImports(n *gotreesitter.Node, lang *gotreesitter.Language, source []byte, relPath string, out *[]store.ImportRow) {
 	mod := fieldText(n, "module_name", lang, source)
 	if mod == "" {
 		return
 	}
-	for i := 0; i < n.NamedChildCount(); i++ {
-		child := n.NamedChild(i)
-		if child == nil {
+	for i := 0; i < n.ChildCount(); i++ {
+		child := n.Child(i)
+		if child == nil || !child.IsNamed() {
 			continue
 		}
 		if n.FieldNameForChild(i, lang) == "module_name" {
@@ -593,8 +705,63 @@ func extractPythonImports(n *gotreesitter.Node, lang *gotreesitter.Language, sou
 	}
 }
 
-// extractJSImports records explicit named imports from a JS/TS
-// `import { a, b as c } from "./mod"` statement.
+// extractPythonModuleImports records module imports from Python
+// `import <module> [as <alias>]` statements using moduleImportMarker.
+func extractPythonModuleImports(n *gotreesitter.Node, lang *gotreesitter.Language, source []byte, relPath string, out *[]store.ImportRow) {
+	for i := 0; i < n.NamedChildCount(); i++ {
+		child := n.NamedChild(i)
+		if child == nil {
+			continue
+		}
+		switch child.Type(lang) {
+		case "dotted_name":
+			name := strings.TrimSpace(child.Text(source))
+			if name != "" {
+				*out = append(*out, store.ImportRow{
+					RelPath: relPath, LocalName: name, ImportedName: moduleImportMarker, Source: name,
+				})
+			}
+		case "aliased_import":
+			orig := fieldText(child, "name", lang, source)
+			alias := fieldText(child, "alias", lang, source)
+			if orig != "" && alias != "" {
+				*out = append(*out, store.ImportRow{
+					RelPath: relPath, LocalName: alias, ImportedName: moduleImportMarker, Source: orig,
+				})
+			}
+		}
+	}
+}
+
+// extractGoImport records a Go import_spec, tagging in-project imports with
+// "go:<relDir>" (using go.mod's module path) and external packages with "ext:".
+func extractGoImport(n *gotreesitter.Node, lang *gotreesitter.Language, source []byte, relPath, goModule string, out *[]store.ImportRow) {
+	rawPath := strings.Trim(fieldText(n, "path", lang, source), "\"`")
+	if rawPath == "" {
+		return
+	}
+	local := fieldText(n, "name", lang, source)
+	if local == "_" || local == "." {
+		return
+	}
+	if local == "" {
+		local = path.Base(rawPath)
+	}
+	src := "ext:" + rawPath
+	if goModule != "" {
+		if rawPath == goModule {
+			src = "go:."
+		} else if strings.HasPrefix(rawPath, goModule+"/") {
+			src = "go:" + strings.TrimPrefix(rawPath, goModule+"/")
+		}
+	}
+	*out = append(*out, store.ImportRow{
+		RelPath: relPath, LocalName: local, ImportedName: moduleImportMarker, Source: src,
+	})
+}
+
+// extractJSImports records named (`import { a, b as c }`) and namespace
+// (`import * as ns`) imports from a JS/TS import statement.
 func extractJSImports(n *gotreesitter.Node, lang *gotreesitter.Language, source []byte, relPath string, out *[]store.ImportRow) {
 	rawSrc := fieldText(n, "source", lang, source)
 	mod := strings.Trim(rawSrc, `"'`)
@@ -606,7 +773,8 @@ func extractJSImports(n *gotreesitter.Node, lang *gotreesitter.Language, source 
 		if node == nil {
 			return
 		}
-		if node.Type(lang) == "import_specifier" {
+		switch node.Type(lang) {
+		case "import_specifier":
 			orig := fieldText(node, "name", lang, source)
 			local := fieldText(node, "alias", lang, source)
 			if local == "" {
@@ -616,6 +784,20 @@ func extractJSImports(n *gotreesitter.Node, lang *gotreesitter.Language, source 
 				*out = append(*out, store.ImportRow{
 					RelPath: relPath, LocalName: local, ImportedName: orig, Source: mod,
 				})
+			}
+			return
+		case "namespace_import":
+			for i := 0; i < node.NamedChildCount(); i++ {
+				child := node.NamedChild(i)
+				if child != nil && child.Type(lang) == "identifier" {
+					local := strings.TrimSpace(child.Text(source))
+					if local != "" {
+						*out = append(*out, store.ImportRow{
+							RelPath: relPath, LocalName: local, ImportedName: moduleImportMarker, Source: mod,
+						})
+					}
+					return
+				}
 			}
 			return
 		}
