@@ -14,10 +14,13 @@ LDFLAGS := -X github.com/Henildiyora/DocuMind/internal/cli.Version=$(VERSION)
 # Install location for `make install` (user-writable by default = no sudo).
 PREFIX ?= $(HOME)/.local
 
-.PHONY: build test lint tidy run clean install
+.PHONY: build web test lint tidy run clean install
 
 build:
 	CGO_ENABLED=0 go build -tags grammar_set_core -ldflags "$(LDFLAGS)" -o $(BINARY) ./cmd/documind
+
+web:
+	cd web && npm run build
 
 # install a from-source build onto PATH. Override target dir with PREFIX, e.g.
 #   sudo make install PREFIX=/usr/local

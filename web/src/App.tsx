@@ -1,0 +1,559 @@
+// File App.tsx renders DocuMind's single-screen code explorer:
+// - Top bar with project name, large search box (press `/` to focus), and theme toggle.
+// - Left pane showing search results while typing, or the project overview when empty.
+// - Right pane showing syntax-highlighted code with real line numbers plus
+//   clickable "Called by" and "Calls" lists with certain/likely badges.
+// Navigation uses window.history.pushState/popstate so the browser Back button
+// returns cleanly to the previously opened item with no router library.
+
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { highlightCode } from './highlight';
+
+interface TopFunction {
+  id: number;
+  name: string;
+  kind: string;
+  file: string;
+  line: number;
+  callers: number;
+}
+
+interface OverviewData {
+  project: string;
+  files: number;
+  symbols: number;
+  languages: Record<string, number>;
+  entry_points: string[];
+  top_functions: TopFunction[];
+}
+
+interface SearchItem {
+  type: 'symbol' | 'text';
+  id: string;
+  symbol: string;
+  kind: string;
+  file: string;
+  start_line: number;
+  end_line: number;
+  preview: string;
+}
+
+interface EdgeItem {
+  id?: number;
+  symbol: string;
+  file: string;
+  line: number;
+  confidence: 'certain' | 'likely';
+}
+
+interface SymbolData {
+  id: number;
+  name: string;
+  kind: string;
+  file: string;
+  start_line: number;
+  end_line: number;
+  parent?: string;
+  comment: string;
+  code: string;
+  callers: EdgeItem[];
+  callees: EdgeItem[];
+}
+
+interface ChunkData {
+  id: string;
+  file: string;
+  start_line: number;
+  end_line: number;
+  language: string;
+  code: string;
+}
+
+type Selection =
+  | { type: 'symbol'; id: string }
+  | { type: 'text'; id: string }
+  | null;
+
+type ThemeMode = 'system' | 'light' | 'dark';
+
+// parseURLState restores the selected item and query string from the URL.
+function parseURLState(): { selection: Selection; query: string } {
+  const params = new URLSearchParams(window.location.search);
+  const query = params.get('q') ?? '';
+  const sym = params.get('symbol');
+  if (sym) {
+    return { selection: { type: 'symbol', id: sym }, query };
+  }
+  const chunk = params.get('chunk');
+  if (chunk) {
+    return { selection: { type: 'text', id: chunk }, query };
+  }
+  return { selection: null, query };
+}
+
+// buildURL encodes selection and search query into a shareable browser URL.
+function buildURL(selection: Selection, query: string): string {
+  const params = new URLSearchParams();
+  if (query.trim()) params.set('q', query.trim());
+  if (selection?.type === 'symbol') params.set('symbol', selection.id);
+  if (selection?.type === 'text') params.set('chunk', selection.id);
+  const qs = params.toString();
+  return qs ? `/?${qs}` : '/';
+}
+
+// basename extracts the final path segment for compact list labels.
+function basename(path: string): string {
+  const parts = path.split('/');
+  return parts[parts.length - 1] || path;
+}
+
+export function App() {
+  const initial = parseURLState();
+  const [overview, setOverview] = useState<OverviewData | null>(null);
+  const [query, setQuery] = useState(initial.query);
+  const [results, setResults] = useState<SearchItem[]>([]);
+  const [searching, setSearching] = useState(false);
+  const [selection, setSelection] = useState<Selection>(initial.selection);
+  const [symbolData, setSymbolData] = useState<SymbolData | null>(null);
+  const [chunkData, setChunkData] = useState<ChunkData | null>(null);
+  const [codeHTML, setCodeHTML] = useState('');
+  const [loadingDetail, setLoadingDetail] = useState(false);
+  const [error, setError] = useState('');
+  const [theme, setTheme] = useState<ThemeMode>('system');
+  const searchInputRef = useRef<HTMLInputElement>(null);
+
+  // Apply explicit light/dark override on <html>; "system" delegates to CSS media query.
+  useEffect(() => {
+    const root = document.documentElement;
+    if (theme === 'system') {
+      root.removeAttribute('data-theme');
+    } else {
+      root.setAttribute('data-theme', theme);
+    }
+  }, [theme]);
+
+  // Press `/` anywhere outside an input to focus the search box.
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== '/' || e.metaKey || e.ctrlKey || e.altKey) return;
+      const tag = (e.target as HTMLElement | null)?.tagName;
+      if (tag === 'INPUT' || tag === 'TEXTAREA') return;
+      e.preventDefault();
+      searchInputRef.current?.focus();
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, []);
+
+  // Load project overview once on startup.
+  useEffect(() => {
+    fetch('/api/overview')
+      .then((res) => res.json())
+      .then((data: OverviewData) => {
+        setOverview(data);
+        document.title = `DocuMind — ${data.project}`;
+      })
+      .catch((err) => setError(`Failed to load overview: ${err.message}`));
+  }, []);
+
+  // Keep React state in sync when the user presses browser Back or Forward.
+  useEffect(() => {
+    const onPopState = () => {
+      const next = parseURLState();
+      setSelection(next.selection);
+      setQuery(next.query);
+    };
+    window.addEventListener('popstate', onPopState);
+    return () => window.removeEventListener('popstate', onPopState);
+  }, []);
+
+  // Debounce live search queries while typing.
+  useEffect(() => {
+    const trimmed = query.trim();
+    if (!trimmed) {
+      setResults([]);
+      setSearching(false);
+      return;
+    }
+    let cancelled = false;
+    setSearching(true);
+    const timer = window.setTimeout(() => {
+      fetch(`/api/search?q=${encodeURIComponent(trimmed)}`)
+        .then((res) => res.json())
+        .then((data: { results?: SearchItem[] }) => {
+          if (!cancelled) {
+            setResults(data.results ?? []);
+            setSearching(false);
+          }
+        })
+        .catch(() => {
+          if (!cancelled) {
+            setResults([]);
+            setSearching(false);
+          }
+        });
+    }, 120);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [query]);
+
+  // Fetch and syntax-highlight the currently selected symbol or text chunk.
+  useEffect(() => {
+    if (!selection) {
+      setSymbolData(null);
+      setChunkData(null);
+      setCodeHTML('');
+      setError('');
+      return;
+    }
+    let cancelled = false;
+    setLoadingDetail(true);
+    setError('');
+
+    const endpoint =
+      selection.type === 'symbol'
+        ? `/api/symbol?id=${encodeURIComponent(selection.id)}`
+        : `/api/chunk?id=${encodeURIComponent(selection.id)}`;
+
+    fetch(endpoint)
+      .then(async (res) => {
+        if (!res.ok) {
+          throw new Error(`HTTP ${res.status}`);
+        }
+        return res.json();
+      })
+      .then(async (data) => {
+        if (cancelled) return;
+        if (selection.type === 'symbol') {
+          const sym = data as SymbolData;
+          setChunkData(null);
+          setSymbolData(sym);
+          const html = await highlightCode(sym.code || '', sym.file);
+          if (!cancelled) setCodeHTML(html);
+        } else {
+          const chunk = data as ChunkData;
+          setSymbolData(null);
+          setChunkData(chunk);
+          const html = await highlightCode(chunk.code || '', chunk.file, chunk.language);
+          if (!cancelled) setCodeHTML(html);
+        }
+        if (!cancelled) setLoadingDetail(false);
+      })
+      .catch((err) => {
+        if (!cancelled) {
+          setSymbolData(null);
+          setChunkData(null);
+          setCodeHTML('');
+          setError(`Could not open item: ${err.message}`);
+          setLoadingDetail(false);
+        }
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [selection]);
+
+  // openItem updates selection and records an entry in browser history.
+  const openItem = useCallback(
+    (next: Selection) => {
+      setSelection(next);
+      window.history.pushState(null, '', buildURL(next, query));
+    },
+    [query],
+  );
+
+  // cycleTheme rotates System -> Light -> Dark -> System.
+  const cycleTheme = () => {
+    setTheme((prev) => (prev === 'system' ? 'light' : prev === 'light' ? 'dark' : 'system'));
+  };
+
+  const sortedLanguages = overview
+    ? Object.entries(overview.languages).sort((a, b) => b[1] - a[1])
+    : [];
+
+  return (
+    <div className="app">
+      <header className="topbar">
+        <button
+          className="brand"
+          type="button"
+          onClick={() => {
+            setQuery('');
+            openItem(null);
+          }}
+        >
+          <span className="brand-mark">DocuMind</span>
+          {overview && <span className="project-name">{overview.project}</span>}
+        </button>
+
+        <div className="search-wrap">
+          <input
+            ref={searchInputRef}
+            className="search-input"
+            type="search"
+            value={query}
+            onChange={(e) => setQuery(e.target.value)}
+            placeholder="Search functions, classes, or code…"
+            aria-label="Search codebase"
+          />
+          {!query && <kbd className="search-kbd">/</kbd>}
+        </div>
+
+        <button className="theme-btn" type="button" onClick={cycleTheme} title="Switch theme">
+          {theme === 'system' ? 'Auto' : theme === 'light' ? 'Light' : 'Dark'}
+        </button>
+      </header>
+
+      <main className="layout">
+        <aside className="sidebar">
+          {query.trim() ? (
+            <section>
+              <div className="section-heading">
+                <span>Results</span>
+                <span className="muted">{searching ? '…' : results.length}</span>
+              </div>
+              {!searching && results.length === 0 && (
+                <p className="empty-note">No matches for “{query.trim()}”.</p>
+              )}
+              <ul className="result-list">
+                {results.map((item) => {
+                  const active =
+                    selection?.type === item.type && selection?.id === item.id;
+                  return (
+                    <li key={`${item.type}-${item.id}-${item.start_line}`}>
+                      <button
+                        type="button"
+                        className={`result-item ${active ? 'active' : ''}`}
+                        onClick={() => openItem({ type: item.type, id: item.id })}
+                      >
+                        <div className="result-top">
+                          <span className="result-name">
+                            {item.symbol || basename(item.file)}
+                          </span>
+                          <span className={`type-badge type-${item.type}`}>
+                            {item.kind || item.type}
+                          </span>
+                        </div>
+                        <div className="result-path">
+                          {item.file}:{item.start_line}-{item.end_line}
+                        </div>
+                        {item.preview && (
+                          <div className="result-preview">
+                            {item.preview.split('\n').slice(0, 2).join(' ')}
+                          </div>
+                        )}
+                      </button>
+                    </li>
+                  );
+                })}
+              </ul>
+            </section>
+          ) : overview ? (
+            <div className="overview">
+              <div className="stats-row">
+                <div className="stat-card">
+                  <span className="stat-value">{overview.files}</span>
+                  <span className="stat-label">Files</span>
+                </div>
+                <div className="stat-card">
+                  <span className="stat-value">{overview.symbols}</span>
+                  <span className="stat-label">Symbols</span>
+                </div>
+              </div>
+
+              <section className="overview-section">
+                <h2 className="section-heading">Languages</h2>
+                <div className="chip-list">
+                  {sortedLanguages.map(([lang, count]) => (
+                    <span className="chip" key={lang}>
+                      {lang} <span className="muted">{count}</span>
+                    </span>
+                  ))}
+                </div>
+              </section>
+
+              {overview.entry_points.length > 0 && (
+                <section className="overview-section">
+                  <h2 className="section-heading">Entry points</h2>
+                  <div className="chip-list">
+                    {overview.entry_points.map((ep) => (
+                      <span className="chip mono" key={ep}>
+                        {ep}
+                      </span>
+                    ))}
+                  </div>
+                </section>
+              )}
+
+              <section className="overview-section">
+                <h2 className="section-heading">Most called functions</h2>
+                {overview.top_functions.length === 0 ? (
+                  <p className="empty-note">No certain call links yet.</p>
+                ) : (
+                  <ul className="result-list">
+                    {overview.top_functions.map((fn) => {
+                      const active =
+                        selection?.type === 'symbol' &&
+                        selection.id === String(fn.id);
+                      return (
+                        <li key={fn.id}>
+                          <button
+                            type="button"
+                            className={`result-item ${active ? 'active' : ''}`}
+                            onClick={() =>
+                              openItem({ type: 'symbol', id: String(fn.id) })
+                            }
+                          >
+                            <div className="result-top">
+                              <span className="result-name">{fn.name}</span>
+                              <span className="count-pill">{fn.callers}</span>
+                            </div>
+                            <div className="result-path">
+                              {fn.file}:{fn.line}
+                            </div>
+                          </button>
+                        </li>
+                      );
+                    })}
+                  </ul>
+                )}
+              </section>
+            </div>
+          ) : (
+            <p className="empty-note">Loading overview…</p>
+          )}
+        </aside>
+
+        <section className="detail">
+          {error && <div className="error-banner">{error}</div>}
+
+          {!selection && !error && (
+            <div className="welcome">
+              <h1>{overview ? overview.project : 'DocuMind'}</h1>
+              <p>
+                Press <kbd>/</kbd> to search symbols or code, or select a function
+                on the left to inspect its definition and call graph.
+              </p>
+            </div>
+          )}
+
+          {loadingDetail && <p className="empty-note">Loading…</p>}
+
+          {!loadingDetail && selection?.type === 'symbol' && symbolData && (
+            <div className="detail-body">
+              <div className="detail-header">
+                <div className="detail-title-row">
+                  <span className="kind-badge">{symbolData.kind}</span>
+                  <h1 className="detail-title">
+                    {symbolData.name}
+                    {symbolData.parent && (
+                      <span className="detail-parent"> ({symbolData.parent})</span>
+                    )}
+                  </h1>
+                </div>
+                <div className="detail-path mono">
+                  {symbolData.file}:{symbolData.start_line}-{symbolData.end_line}
+                </div>
+              </div>
+
+              {symbolData.comment && (
+                <pre className="doc-comment">{symbolData.comment}</pre>
+              )}
+
+              <div
+                className="code-block"
+                style={{ counterReset: `line ${symbolData.start_line - 1}` }}
+                dangerouslySetInnerHTML={{ __html: codeHTML }}
+              />
+
+              <div className="relations">
+                <RelationList
+                  title="Called by"
+                  items={symbolData.callers}
+                  onOpen={(id) => openItem({ type: 'symbol', id: String(id) })}
+                />
+                <RelationList
+                  title="Calls"
+                  items={symbolData.callees}
+                  onOpen={(id) => openItem({ type: 'symbol', id: String(id) })}
+                />
+              </div>
+            </div>
+          )}
+
+          {!loadingDetail && selection?.type === 'text' && chunkData && (
+            <div className="detail-body">
+              <div className="detail-header">
+                <div className="detail-title-row">
+                  <span className="kind-badge">{chunkData.language || 'text'}</span>
+                  <h1 className="detail-title">{basename(chunkData.file)}</h1>
+                </div>
+                <div className="detail-path mono">
+                  {chunkData.file}:{chunkData.start_line}-{chunkData.end_line}
+                </div>
+              </div>
+
+              <div
+                className="code-block"
+                style={{ counterReset: `line ${chunkData.start_line - 1}` }}
+                dangerouslySetInnerHTML={{ __html: codeHTML }}
+              />
+            </div>
+          )}
+        </section>
+      </main>
+    </div>
+  );
+}
+
+// RelationList renders either "Called by" or "Calls" with certain/likely badges.
+function RelationList({
+  title,
+  items,
+  onOpen,
+}: {
+  title: string;
+  items: EdgeItem[];
+  onOpen: (id: number) => void;
+}) {
+  return (
+    <div className="relation-card">
+      <div className="section-heading">
+        <span>{title}</span>
+        <span className="muted">{items.length}</span>
+      </div>
+      {items.length === 0 ? (
+        <p className="empty-note">None</p>
+      ) : (
+        <ul className="edge-list">
+          {items.map((edge, idx) => {
+            const clickable = Boolean(edge.id && edge.id > 0);
+            return (
+              <li key={`${edge.file}-${edge.line}-${edge.symbol}-${idx}`}>
+                <button
+                  type="button"
+                  className={`edge-item ${clickable ? 'clickable' : ''}`}
+                  disabled={!clickable}
+                  onClick={() => clickable && onOpen(edge.id!)}
+                >
+                  <div className="edge-main">
+                    <span className="edge-symbol">{edge.symbol}</span>
+                    <span className="edge-loc mono">
+                      {edge.file}:{edge.line}
+                    </span>
+                  </div>
+                  <span className={`conf-badge conf-${edge.confidence}`}>
+                    {edge.confidence}
+                  </span>
+                </button>
+              </li>
+            );
+          })}
+        </ul>
+      )}
+    </div>
+  );
+}

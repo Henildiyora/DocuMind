@@ -8,6 +8,7 @@ package server
 
 import (
 	"encoding/json"
+	"io/fs"
 	"net/http"
 	"path/filepath"
 	"sort"
@@ -19,6 +20,7 @@ import (
 	"github.com/Henildiyora/DocuMind/internal/search"
 	"github.com/Henildiyora/DocuMind/internal/store"
 	"github.com/Henildiyora/DocuMind/internal/structural"
+	"github.com/Henildiyora/DocuMind/web"
 )
 
 // Server holds the precomputed index graph and handles the /api/* HTTP routes.
@@ -159,14 +161,36 @@ func New(root string, db *store.DB, cfg config.Config, facts structural.Facts) (
 	return s, nil
 }
 
-// Handler returns the http.Handler serving /api/search, /api/symbol,
-// /api/chunk, and /api/overview.
+// Handler returns the http.Handler serving the /api/* endpoints and the
+// embedded web UI built into web/dist.
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /api/search", s.handleSearch)
 	mux.HandleFunc("GET /api/symbol", s.handleSymbol)
 	mux.HandleFunc("GET /api/chunk", s.handleChunk)
 	mux.HandleFunc("GET /api/overview", s.handleOverview)
+
+	// Serve embedded frontend assets; fall back to index.html for client URLs
+	// such as "/?symbol=228" so refreshes and browser Back always render.
+	distFS, err := fs.Sub(web.DistFS, "dist")
+	if err == nil {
+		fileServer := http.FileServer(http.FS(distFS))
+		mux.HandleFunc("GET /", func(w http.ResponseWriter, r *http.Request) {
+			if strings.HasPrefix(r.URL.Path, "/api/") {
+				writeJSON(w, http.StatusNotFound, map[string]string{"error": "not found"})
+				return
+			}
+			clean := strings.TrimPrefix(r.URL.Path, "/")
+			if clean == "" {
+				fileServer.ServeHTTP(w, r)
+				return
+			}
+			if _, statErr := fs.Stat(distFS, clean); statErr != nil {
+				r.URL.Path = "/"
+			}
+			fileServer.ServeHTTP(w, r)
+		})
+	}
 	return mux
 }
 
