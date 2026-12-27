@@ -17,7 +17,6 @@ import (
 type Config struct {
 	// Retrieval and ranking settings.
 	TopK          int     `toml:"top_k"`
-	RRFK          int     `toml:"rrf_k"` // constant used in Reciprocal Rank Fusion
 	MinScoreRatio float64 `toml:"min_score_ratio"`
 
 	// Chunking limits for AST and line-window splitting.
@@ -43,7 +42,6 @@ type Config struct {
 func Default() Config {
 	return Config{
 		TopK:          8,
-		RRFK:          60,
 		MinScoreRatio: 0.35,
 
 		ChunkSize:    800,

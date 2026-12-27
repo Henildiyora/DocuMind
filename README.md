@@ -5,8 +5,9 @@ LLM, and no C compiler required.
 
 DocuMind parses Python, Go, JavaScript (including `.jsx`), and TypeScript
 (including `.tsx`) with `gotreesitter` to split code at declaration boundaries
-and stores metadata in SQLite plus a Bleve keyword index under `.documind/`.
-Other supported text and code files use a line-window fallback splitter.
+and stores metadata and an FTS5 trigram keyword index in SQLite under
+`.documind/`. Other supported text and code files use a line-window fallback
+splitter.
 
 ## Build
 

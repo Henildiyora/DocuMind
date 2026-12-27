@@ -1,6 +1,7 @@
-// Package search implements local keyword retrieval (Bleve) with Reciprocal
-// Rank Fusion helpers and re-ranking that boosts filename matches and demotes
-// generated artifacts. All ranking logic is pure and unit-testable.
+// Package search implements local keyword retrieval over SQLite FTS5
+// (trigram tokenizer, BM25 ranking) with re-ranking that boosts filename
+// matches and demotes generated artifacts. All ranking logic is pure and
+// unit-testable.
 package search
 
 import (
@@ -11,7 +12,6 @@ import (
 	"strings"
 
 	"github.com/Henildiyora/DocuMind/internal/config"
-	"github.com/Henildiyora/DocuMind/internal/kwindex"
 	"github.com/Henildiyora/DocuMind/internal/store"
 )
 
@@ -26,128 +26,39 @@ type SearchHit struct {
 	SymbolKind string
 	Text       string
 	Score      float64
-	BM25Rank   int // 1-based rank in keyword results, 0 if absent
+	BM25Rank   int // 1-based rank in FTS5 BM25 results
 }
 
-// Retriever bundles the stores needed for local keyword search.
+// Retriever bundles the SQLite store and config needed for local search.
 type Retriever struct {
 	DB  *store.DB
-	KW  *kwindex.Index
 	Cfg config.Config
 }
 
-// scored is an intermediate fused result.
-type scored struct {
-	id    string
-	score float64
-	ranks []int
-}
-
-// FuseRRF merges N ranked id lists with Reciprocal Rank Fusion. k is the RRF
-// constant (typically 60); topN caps the output. Returns fused entries sorted by
-// score descending, each carrying its 1-based rank within every input list (0 =
-// absent from that list).
-func FuseRRF(rankings [][]string, k, topN int) []scored {
-	scores := map[string]float64{}
-	perSource := map[string][]int{}
-	nLists := len(rankings)
-
-	for srcIdx, ranking := range rankings {
-		for rank, id := range ranking {
-			scores[id] += 1.0 / float64(k+rank+1)
-			if _, ok := perSource[id]; !ok {
-				perSource[id] = make([]int, nLists)
-			}
-			perSource[id][srcIdx] = rank + 1
-		}
-	}
-
-	fused := make([]scored, 0, len(scores))
-	for id, sc := range scores {
-		fused = append(fused, scored{id: id, score: sc, ranks: perSource[id]})
-	}
-	sort.SliceStable(fused, func(i, j int) bool { return fused[i].score > fused[j].score })
-	if topN > 0 && len(fused) > topN {
-		fused = fused[:topN]
-	}
-	return fused
-}
-
-// Search runs keyword retrieval against Bleve and returns ranked hits.
+// Search queries SQLite FTS5 using BM25 ranking and returns up to topK hits.
 func (r *Retriever) Search(_ context.Context, query string, topK int) ([]SearchHit, error) {
 	k := topK
 	if k <= 0 {
 		k = r.Cfg.TopK
 	}
+	// Over-fetch slightly so filename boosting and artifact demotion in Refine
+	// can promote better matches into the final topK.
 	pool := k * 4
 	if pool < 20 {
 		pool = 20
 	}
 
-	bm25IDs, err := r.KW.Search(query, pool)
+	rows, err := r.DB.SearchFTS(query, pool)
 	if err != nil {
 		return nil, err
 	}
-	if len(bm25IDs) == 0 {
+	if len(rows) == 0 {
 		return nil, nil
 	}
 
-	fused := FuseRRF([][]string{bm25IDs}, r.Cfg.RRFK, k)
-	return r.hydrate(fused)
-}
-
-// SearchMulti runs Search for each query and fuses the ranked id lists with RRF.
-func (r *Retriever) SearchMulti(ctx context.Context, queries []string, topK int) ([]SearchHit, error) {
-	k := topK
-	if k <= 0 {
-		k = r.Cfg.TopK
-	}
-	var cleaned []string
-	for _, q := range queries {
-		if s := strings.TrimSpace(q); s != "" {
-			cleaned = append(cleaned, s)
-		}
-	}
-	if len(cleaned) == 0 {
-		return nil, nil
-	}
-	if len(cleaned) == 1 {
-		return r.Search(ctx, cleaned[0], k)
-	}
-
-	var rankings [][]string
-	for _, q := range cleaned {
-		hits, err := r.Search(ctx, q, max(k, 12))
-		if err != nil {
-			return nil, err
-		}
-		ids := make([]string, len(hits))
-		for i, h := range hits {
-			ids[i] = h.ChunkID
-		}
-		rankings = append(rankings, ids)
-	}
-	fused := FuseRRF(rankings, r.Cfg.RRFK, k)
-	return r.hydrate(fused)
-}
-
-// hydrate loads full chunk rows from SQLite for the fused ranking IDs.
-func (r *Retriever) hydrate(fused []scored) ([]SearchHit, error) {
-	ids := make([]string, len(fused))
-	for i, f := range fused {
-		ids[i] = f.id
-	}
-	rows, err := r.DB.ChunksByIDs(ids)
-	if err != nil {
-		return nil, err
-	}
-	hits := make([]SearchHit, 0, len(fused))
-	for _, f := range fused {
-		row, ok := rows[f.id]
-		if !ok {
-			continue
-		}
-		hit := SearchHit{
+	hits := make([]SearchHit, 0, len(rows))
+	for i, row := range rows {
+		hits = append(hits, SearchHit{
 			ChunkID:    row.ChunkID,
 			RelPath:    row.RelPath,
 			Language:   row.Language,
@@ -156,12 +67,12 @@ func (r *Retriever) hydrate(fused []scored) ([]SearchHit, error) {
 			Symbol:     row.Symbol,
 			SymbolKind: row.SymbolKind,
 			Text:       row.Text,
-			Score:      f.score,
-		}
-		if len(f.ranks) > 0 {
-			hit.BM25Rank = f.ranks[0]
-		}
-		hits = append(hits, hit)
+			Score:      row.Score,
+			BM25Rank:   i + 1,
+		})
+	}
+	if len(hits) > k {
+		hits = hits[:k]
 	}
 	return hits, nil
 }

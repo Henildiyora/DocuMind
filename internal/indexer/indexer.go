@@ -1,6 +1,5 @@
 // Package indexer orchestrates the local indexing pipeline: walk -> chunk ->
-// store -> keyword index. It writes two stores under <project>/.documind/: the
-// SQLite metadata database (ground truth) and the Bleve keyword index.
+// store (SQLite metadata + FTS5 trigram index).
 package indexer
 
 import (
@@ -14,7 +13,6 @@ import (
 	"github.com/Henildiyora/DocuMind/internal/chunker"
 	"github.com/Henildiyora/DocuMind/internal/config"
 	"github.com/Henildiyora/DocuMind/internal/ignorerules"
-	"github.com/Henildiyora/DocuMind/internal/kwindex"
 	"github.com/Henildiyora/DocuMind/internal/store"
 )
 
@@ -61,7 +59,6 @@ func (o Options) progress(phase string, done, total int) {
 type Paths struct {
 	IndexDir string
 	Meta     string
-	Bleve    string
 	State    string
 }
 
@@ -71,21 +68,15 @@ func PathsFor(root string, cfg config.Config) Paths {
 	return Paths{
 		IndexDir: dir,
 		Meta:     filepath.Join(dir, "meta.sqlite"),
-		Bleve:    filepath.Join(dir, "bleve"),
 		State:    filepath.Join(dir, "state.json"),
 	}
 }
 
-// Exists reports whether a usable index is present (metadata db + keyword index).
+// Exists reports whether a usable SQLite index is present.
 func Exists(root string, cfg config.Config) bool {
 	p := PathsFor(root, cfg)
-	if _, err := os.Stat(p.Meta); err != nil {
-		return false
-	}
-	if _, err := os.Stat(p.Bleve); err != nil {
-		return false
-	}
-	return true
+	_, err := os.Stat(p.Meta)
+	return err == nil
 }
 
 // Reset deletes the entire .documind/ directory for a project.
@@ -109,7 +100,8 @@ func BuildOrUpdate(_ context.Context, root string, cfg config.Config, opts Optio
 }
 
 // buildLocked performs the indexing pass while the caller holds the project
-// lock: diff files against SQLite, re-chunk changed files, and rebuild Bleve.
+// lock: diff files against SQLite, purge stale rows (and their FTS5 entries),
+// and chunk/insert only new or modified files.
 func buildLocked(root string, cfg config.Config, opts Options) (Stats, error) {
 	paths := PathsFor(root, cfg)
 	var stats Stats
@@ -166,14 +158,13 @@ func buildLocked(root string, cfg config.Config, opts Options) (Stats, error) {
 	}
 	stats.RemovedFiles = len(removed)
 
-	// Purge stale metadata rows for removed and modified files before inserting
-	// their updated chunks.
+	// Purge stale metadata and FTS5 rows for removed and modified files.
 	toPurge := append(append([]string{}, removed...), relPaths(newOrChanged)...)
 	if err := db.DeleteFiles(toPurge); err != nil {
 		return stats, err
 	}
 
-	// Chunk new or changed files and persist their metadata.
+	// Chunk new or changed files and persist both metadata and FTS5 entries.
 	var newChunks []chunker.Chunk
 	for i, rec := range newOrChanged {
 		opts.progress("chunking", i, max(len(newOrChanged), 1))
@@ -187,27 +178,11 @@ func buildLocked(root string, cfg config.Config, opts Options) (Stats, error) {
 		return stats, err
 	}
 
-	// Rebuild the keyword index from the full chunk set to keep IDF accurate
-	// and avoid stale-id bookkeeping.
-	opts.progress("keyword", 0, 1)
-	allChunks, err := db.AllChunks()
+	totalChunks, err := db.CountChunks()
 	if err != nil {
 		return stats, err
 	}
-	kw, err := kwindex.Open(paths.Bleve)
-	if err != nil {
-		return stats, err
-	}
-	if err := kw.Rebuild(toKwDocs(allChunks)); err != nil {
-		kw.Close()
-		return stats, err
-	}
-	if err := kw.Close(); err != nil {
-		return stats, err
-	}
-	opts.progress("keyword", 1, 1)
-
-	stats.TotalChunks = len(allChunks)
+	stats.TotalChunks = totalChunks
 
 	// Persist index metadata for inspection.
 	writeState(paths.State, state{
@@ -219,20 +194,6 @@ func buildLocked(root string, cfg config.Config, opts Options) (Stats, error) {
 	})
 
 	return stats, nil
-}
-
-func toKwDocs(rows []store.ChunkRow) []kwindex.Doc {
-	docs := make([]kwindex.Doc, len(rows))
-	for i, r := range rows {
-		docs[i] = kwindex.Doc{
-			ID:       r.ChunkID,
-			Text:     r.Text,
-			RelPath:  r.RelPath,
-			Symbol:   r.Symbol,
-			Language: r.Language,
-		}
-	}
-	return docs
 }
 
 func relPaths(records []chunker.FileRecord) []string {

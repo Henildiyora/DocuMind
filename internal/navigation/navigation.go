@@ -12,7 +12,6 @@ import (
 	"strings"
 
 	"github.com/Henildiyora/DocuMind/internal/chunker"
-	"github.com/Henildiyora/DocuMind/internal/kwindex"
 	"github.com/Henildiyora/DocuMind/internal/store"
 	"github.com/odvcencio/gotreesitter"
 )
@@ -277,8 +276,8 @@ type Usage struct {
 
 // TraceUsages returns the symbol's definition chunks (matched by the stored
 // symbol column) plus other chunks that reference the identifier project-wide
-// (via a keyword term query).
-func TraceUsages(db *store.DB, kw *kwindex.Index, symbol Symbol, limit int) ([]Usage, error) {
+// (via SQLite FTS5 trigram search).
+func TraceUsages(db *store.DB, symbol Symbol, limit int) ([]Usage, error) {
 	if limit <= 0 {
 		limit = 12
 	}
@@ -302,20 +301,15 @@ func TraceUsages(db *store.DB, kw *kwindex.Index, symbol Symbol, limit int) ([]U
 		}
 	}
 
-	// Usages: keyword search for the identifier, then keep chunks that actually
+	// Usages: FTS5 search for the identifier, then keep chunks that actually
 	// mention it as a whole word.
-	ids, err := kw.Search(symbol.Name, limit*3)
-	if err != nil {
-		return usages, err
-	}
-	rows, err := db.ChunksByIDs(ids)
+	matches, err := db.SearchFTS(symbol.Name, limit*3)
 	if err != nil {
 		return usages, err
 	}
 	wordRe := regexp.MustCompile(`\b` + regexp.QuoteMeta(symbol.Name) + `\b`)
-	for _, id := range ids {
-		c, ok := rows[id]
-		if !ok || defSeen[c.ChunkID] {
+	for _, c := range matches {
+		if defSeen[c.ChunkID] {
 			continue
 		}
 		if !wordRe.MatchString(c.Text) {

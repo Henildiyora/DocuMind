@@ -4,31 +4,26 @@ package cli
 import (
 	"github.com/Henildiyora/DocuMind/internal/config"
 	"github.com/Henildiyora/DocuMind/internal/indexer"
-	"github.com/Henildiyora/DocuMind/internal/kwindex"
 	"github.com/Henildiyora/DocuMind/internal/search"
 	"github.com/Henildiyora/DocuMind/internal/store"
 )
 
-// retrieverBundle owns the open handles behind a Retriever so callers can close
-// them together.
+// retrieverBundle owns the open SQLite handle behind a Retriever so callers can
+// close it cleanly.
 type retrieverBundle struct {
 	Retriever *search.Retriever
 	db        *store.DB
-	kw        *kwindex.Index
 }
 
-// Close releases the keyword index and metadata database handles.
+// Close releases the metadata database handle.
 func (b *retrieverBundle) Close() {
-	if b.kw != nil {
-		b.kw.Close()
-	}
 	if b.db != nil {
 		b.db.Close()
 	}
 }
 
-// openRetriever opens the SQLite metadata store and Bleve keyword index for a
-// project and wires them into a Retriever.
+// openRetriever opens the SQLite metadata and FTS5 database for a project and
+// wires it into a Retriever.
 func openRetriever(root string, cfg config.Config) (*retrieverBundle, error) {
 	paths := indexer.PathsFor(root, cfg)
 
@@ -36,16 +31,10 @@ func openRetriever(root string, cfg config.Config) (*retrieverBundle, error) {
 	if err != nil {
 		return nil, err
 	}
-	kw, err := kwindex.Open(paths.Bleve)
-	if err != nil {
-		db.Close()
-		return nil, err
-	}
 
 	return &retrieverBundle{
-		Retriever: &search.Retriever{DB: db, KW: kw, Cfg: cfg},
+		Retriever: &search.Retriever{DB: db, Cfg: cfg},
 		db:        db,
-		kw:        kw,
 	}, nil
 }
 

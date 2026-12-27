@@ -51,31 +51,3 @@ func TestFilenameHints(t *testing.T) {
 		t.Errorf("expected main.go hint, got %v", hints)
 	}
 }
-
-// TestFuseRRF checks that an id appearing high in both lists beats ids appearing
-// in only one.
-func TestFuseRRF(t *testing.T) {
-	bm25 := []string{"a", "b", "c"}
-	vec := []string{"b", "d", "a"}
-	fused := FuseRRF([][]string{bm25, vec}, 60, 10)
-	if len(fused) == 0 {
-		t.Fatal("expected fused results")
-	}
-	// "b" is rank 2 in bm25 and rank 1 in vec; "a" is rank 1 in bm25 and rank 3
-	// in vec. Both appear twice; the top result must be one of them.
-	top := fused[0].id
-	if top != "a" && top != "b" {
-		t.Fatalf("expected 'a' or 'b' on top, got %q", top)
-	}
-	// Single-list ids (c, d) must score below the two-list ids.
-	scoreByID := map[string]float64{}
-	for _, f := range fused {
-		scoreByID[f.id] = f.score
-	}
-	if scoreByID["a"] <= scoreByID["c"] {
-		t.Errorf("expected 'a' to outscore 'c'")
-	}
-	if scoreByID["b"] <= scoreByID["d"] {
-		t.Errorf("expected 'b' to outscore 'd'")
-	}
-}
