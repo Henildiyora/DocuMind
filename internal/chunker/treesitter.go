@@ -3,7 +3,9 @@
 //
 // Only Python, Go, JavaScript (including .jsx), and TypeScript (including
 // .tsx) are parsed via tree-sitter; all other languages fall back to the
-// line-window splitter in chunker.go.
+// line-window splitter in chunker.go. Leading comments and decorators directly
+// above a declaration (no blank line between) are attached to that
+// declaration's chunk so doc comments are never orphaned as tiny chunks.
 package chunker
 
 import (
@@ -14,6 +16,10 @@ import (
 	"github.com/odvcencio/gotreesitter"
 	"github.com/odvcencio/gotreesitter/grammars"
 )
+
+// tinyChunkLines is the maximum line span treated as a tiny non-declaration
+// chunk eligible for merging with a neighbouring non-declaration chunk.
+const tinyChunkLines = 3
 
 // GrammarFor returns the pure-Go tree-sitter grammar for a language label, if
 // supported. Only Python, Go, JavaScript, and TypeScript/TSX are enabled.
@@ -109,9 +115,33 @@ var kindByType = map[string]string{
 	"variable_declaration":           "binding",
 }
 
+// topNode holds precomputed metadata for one top-level named AST child while
+// attaching leading comments/decorators and grouping non-declaration code.
+type topNode struct {
+	node       *gotreesitter.Node
+	nodeType   string
+	startLine  int
+	endLine    int
+	startByte  uint32
+	endByte    uint32
+	isSig      bool
+	isAttach   bool
+	claimed    bool
+}
+
+// isAttachableNode reports whether a top-level node is a comment or decorator
+// that should attach to a following declaration when separated by no blank line.
+func isAttachableNode(nodeType string) bool {
+	return nodeType == "comment" || nodeType == "decorator"
+}
+
 // astChunks parses source with the given pure-Go grammar and returns chunks
-// aligned to top-level declaration boundaries. It returns nil on parse failure
-// or an empty tree so the caller falls back to line-window chunking.
+// aligned to top-level declaration boundaries. Leading comments and decorators
+// directly above a declaration (no blank line) are folded into that
+// declaration's chunk, and tiny non-declaration pieces are merged into adjacent
+// non-declaration chunks without dropping source lines or merging declarations.
+// Returns nil on parse failure or an empty tree so the caller uses fallback
+// line-window chunking.
 func astChunks(source []byte, lang *gotreesitter.Language, langLabel string, cfg config.Config) []chunkPiece {
 	parser := gotreesitter.NewParser(lang)
 	tree, err := parser.Parse(source)
@@ -127,78 +157,172 @@ func astChunks(source []byte, lang *gotreesitter.Language, langLabel string, cfg
 
 	sig := significantTypes[langLabel]
 
-	var pieces []chunkPiece
-	// buffer accumulates consecutive non-significant top-level nodes so leading
-	// imports and stray statements still get indexed together.
-	var buf []string
-	bufStart, bufEnd := 0, 0
-	flush := func() {
-		if len(buf) == 0 {
-			return
-		}
-		text := strings.Join(buf, "\n")
-		if strings.TrimSpace(text) != "" {
-			pieces = append(pieces, chunkPiece{startLine: bufStart, endLine: bufEnd, text: text})
-		}
-		buf = nil
-	}
-
-	// Walk every top-level named child: emit significant declarations as their
-	// own chunks (splitting oversized ones while preserving symbol metadata), and
-	// buffer non-significant nodes until the next declaration or EOF.
+	// Collect all top-level named children with their line and byte ranges so
+	// we can look backward for contiguous doc comments and decorators.
 	count := root.NamedChildCount()
+	items := make([]topNode, 0, count)
 	for i := 0; i < count; i++ {
 		node := root.NamedChild(i)
 		if node == nil {
 			continue
 		}
 		nodeType := node.Type(lang)
-		startLine := int(node.StartPoint().Row) + 1
-		endLine := endLineOf(node)
+		items = append(items, topNode{
+			node:      node,
+			nodeType:  nodeType,
+			startLine: int(node.StartPoint().Row) + 1,
+			endLine:   endLineOf(node),
+			startByte: node.StartByte(),
+			endByte:   node.EndByte(),
+			isSig:     sig[nodeType],
+			isAttach:  isAttachableNode(nodeType),
+		})
+	}
 
-		if sig[nodeType] {
+	// For each declaration, remember the index of the earliest contiguous
+	// leading comment or decorator node to attach (no blank line between them).
+	// Trailing comments that share a line with a preceding statement are left
+	// unclaimed so they stay with the statement they annotate.
+	attachStart := make([]int, len(items))
+	for i := range items {
+		attachStart[i] = i
+		if !items[i].isSig {
+			continue
+		}
+		curStart := items[i].startLine
+		for j := i - 1; j >= 0; j-- {
+			if !items[j].isAttach || items[j].claimed {
+				break
+			}
+			// Require no blank line between this comment/decorator and the line
+			// immediately below it.
+			if items[j].endLine+1 != curStart {
+				break
+			}
+			// Skip trailing inline comments that sit on the same line as the
+			// previous non-attachable node.
+			if j > 0 && items[j].startLine == items[j-1].endLine {
+				break
+			}
+			items[j].claimed = true
+			attachStart[i] = j
+			curStart = items[j].startLine
+		}
+	}
+
+	type pieceMeta struct {
+		piece  chunkPiece
+		isDecl bool
+	}
+
+	var raw []pieceMeta
+	// bufStart/bufEnd track the byte and line span of consecutive unclaimed
+	// non-declaration nodes so exact source text is preserved between them.
+	hasBuf := false
+	bufStartLine, bufEndLine := 0, 0
+	bufStartByte, bufEndByte := uint32(0), uint32(0)
+
+	flush := func() {
+		if !hasBuf {
+			return
+		}
+		text := string(source[bufStartByte:bufEndByte])
+		if strings.TrimSpace(text) != "" {
+			raw = append(raw, pieceMeta{
+				piece: chunkPiece{
+					startLine: bufStartLine,
+					endLine:   bufEndLine,
+					text:      text,
+				},
+				isDecl: false,
+			})
+		}
+		hasBuf = false
+	}
+
+	// Emit chunks in source order: declarations include any attached comments or
+	// decorators, while unclaimed non-declaration nodes are grouped together.
+	for i, it := range items {
+		if it.claimed {
+			continue
+		}
+		if it.isSig {
 			flush()
-			target := unwrapDeclaration(node, lang)
+			first := items[attachStart[i]]
+			startLine := first.startLine
+			endLine := it.endLine
+			target := unwrapDeclaration(it.node, lang)
 			targetType := target.Type(lang)
 			symbol := symbolName(target, lang, source)
 			kind := kindByType[targetType]
 			if kind == "" {
-				kind = kindByType[nodeType]
+				kind = kindByType[it.nodeType]
 			}
-			text := node.Text(source)
+			text := string(source[first.startByte:it.endByte])
 			maxChars := cfg.ChunkSize * 6
 			if len(text) > maxChars && maxChars > 0 {
-				// Split a very large declaration but keep its symbol on each
-				// part, offsetting line numbers into the original file.
+				// Split an oversized declaration while keeping its symbol and
+				// line offsets accurate relative to the original file.
 				for _, part := range fallbackChunks(text, cfg.ChunkSize, cfg.ChunkOverlap) {
-					pieces = append(pieces, chunkPiece{
-						startLine:  startLine + part.startLine - 1,
-						endLine:    startLine + part.endLine - 1,
-						symbol:     symbol,
-						symbolKind: kind,
-						text:       part.text,
+					raw = append(raw, pieceMeta{
+						piece: chunkPiece{
+							startLine:  startLine + part.startLine - 1,
+							endLine:    startLine + part.endLine - 1,
+							symbol:     symbol,
+							symbolKind: kind,
+							text:       part.text,
+						},
+						isDecl: true,
 					})
 				}
 			} else {
-				pieces = append(pieces, chunkPiece{
-					startLine:  startLine,
-					endLine:    endLine,
-					symbol:     symbol,
-					symbolKind: kind,
-					text:       text,
+				raw = append(raw, pieceMeta{
+					piece: chunkPiece{
+						startLine:  startLine,
+						endLine:    endLine,
+						symbol:     symbol,
+						symbolKind: kind,
+						text:       text,
+					},
+					isDecl: true,
 				})
 			}
 			continue
 		}
 
-		// Non-significant node: accumulate into the buffer.
-		if len(buf) == 0 {
-			bufStart = startLine
+		// Non-declaration node: extend the active buffer span.
+		if !hasBuf {
+			hasBuf = true
+			bufStartLine = it.startLine
+			bufStartByte = it.startByte
 		}
-		bufEnd = endLine
-		buf = append(buf, node.Text(source))
+		bufEndLine = it.endLine
+		bufEndByte = it.endByte
 	}
 	flush()
+
+	// Merge any remaining tiny non-declaration pieces (<= tinyChunkLines) into
+	// an adjacent non-declaration chunk. Declarations are never merged together
+	// and never absorbed into non-declaration chunks.
+	merged := make([]pieceMeta, 0, len(raw))
+	for _, cur := range raw {
+		if len(merged) > 0 && !cur.isDecl && !merged[len(merged)-1].isDecl {
+			prev := &merged[len(merged)-1]
+			prevLines := prev.piece.endLine - prev.piece.startLine + 1
+			curLines := cur.piece.endLine - cur.piece.startLine + 1
+			if prevLines <= tinyChunkLines || curLines <= tinyChunkLines {
+				prev.piece.endLine = cur.piece.endLine
+				prev.piece.text = prev.piece.text + "\n" + cur.piece.text
+				continue
+			}
+		}
+		merged = append(merged, cur)
+	}
+
+	pieces := make([]chunkPiece, 0, len(merged))
+	for _, m := range merged {
+		pieces = append(pieces, m.piece)
+	}
 	return pieces
 }
 
