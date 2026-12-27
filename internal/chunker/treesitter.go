@@ -1,57 +1,60 @@
+// File treesitter.go implements AST-aware code chunking using the pure-Go
+// gotreesitter runtime (no cgo required).
+//
+// Only Python, Go, JavaScript (including .jsx), and TypeScript (including
+// .tsx) are parsed via tree-sitter; all other languages fall back to the
+// line-window splitter in chunker.go.
 package chunker
 
 import (
-	"context"
+	"path/filepath"
 	"strings"
 
 	"github.com/Henildiyora/DocuMind/internal/config"
-	sitter "github.com/smacker/go-tree-sitter"
-	"github.com/smacker/go-tree-sitter/c"
-	"github.com/smacker/go-tree-sitter/cpp"
-	"github.com/smacker/go-tree-sitter/golang"
-	"github.com/smacker/go-tree-sitter/java"
-	"github.com/smacker/go-tree-sitter/javascript"
-	"github.com/smacker/go-tree-sitter/python"
-	"github.com/smacker/go-tree-sitter/rust"
-	typescript "github.com/smacker/go-tree-sitter/typescript/typescript"
+	"github.com/odvcencio/gotreesitter"
+	"github.com/odvcencio/gotreesitter/grammars"
 )
 
-// GrammarFor returns the tree-sitter grammar for a language label, if one is
-// compiled in. Exposed for the navigation package's symbol resolution.
-func GrammarFor(language string) (*sitter.Language, bool) {
+// GrammarFor returns the pure-Go tree-sitter grammar for a language label, if
+// supported. Only Python, Go, JavaScript, and TypeScript/TSX are enabled.
+func GrammarFor(language string) (*gotreesitter.Language, bool) {
 	return treeSitterLang(language)
 }
 
-// treeSitterLang returns the tree-sitter grammar for a language label, if we
-// have one compiled in. Languages without a grammar use the line-window
-// fallback chunker.
-func treeSitterLang(language string) (*sitter.Language, bool) {
+// GrammarForPath returns the tree-sitter grammar for a source file path.
+// It selects the dedicated TSX grammar for .tsx files while keeping
+// DetectLanguage's "typescript" label unchanged for stored metadata.
+func GrammarForPath(path string) (*gotreesitter.Language, bool) {
+	if strings.ToLower(filepath.Ext(path)) == ".tsx" {
+		return grammars.TsxLanguage(), true
+	}
+	return treeSitterLang(DetectLanguage(path))
+}
+
+// treeSitterLang maps supported language labels to their embedded pure-Go
+// gotreesitter grammars. Unsupported labels return false so callers use the
+// line-window fallback chunker.
+func treeSitterLang(language string) (*gotreesitter.Language, bool) {
 	switch language {
 	case "go":
-		return golang.GetLanguage(), true
+		return grammars.GoLanguage(), true
 	case "python":
-		return python.GetLanguage(), true
+		return grammars.PythonLanguage(), true
 	case "javascript":
-		return javascript.GetLanguage(), true
+		return grammars.JavascriptLanguage(), true
 	case "typescript":
-		return typescript.GetLanguage(), true
-	case "java":
-		return java.GetLanguage(), true
-	case "c":
-		return c.GetLanguage(), true
-	case "cpp":
-		return cpp.GetLanguage(), true
-	case "rust":
-		return rust.GetLanguage(), true
+		return grammars.TypescriptLanguage(), true
+	case "tsx":
+		return grammars.TsxLanguage(), true
 	default:
 		return nil, false
 	}
 }
 
-// significantTypes lists, per language, the top-level AST node types that become
-// their own chunk (functions, classes, structs, etc.). Everything else at the
-// top level (imports, stray statements) is grouped into fallback-style chunks so
-// no source is lost.
+// significantTypes lists, per supported language, the top-level AST node types
+// that become their own chunk (functions, methods, classes, types, exports).
+// Other top-level nodes (imports, stray statements) are grouped into fallback
+// chunks so no source code is dropped.
 var significantTypes = map[string]map[string]bool{
 	"go": {
 		"function_declaration": true,
@@ -85,88 +88,37 @@ var significantTypes = map[string]map[string]bool{
 		"variable_declaration":           true,
 		"export_statement":               true,
 	},
-	"java": {
-		"class_declaration":       true,
-		"interface_declaration":   true,
-		"enum_declaration":        true,
-		"record_declaration":      true,
-		"method_declaration":      true,
-		"constructor_declaration": true,
-	},
-	"c": {
-		"function_definition": true,
-		"struct_specifier":    true,
-		"enum_specifier":      true,
-		"union_specifier":     true,
-		"type_definition":     true,
-	},
-	"cpp": {
-		"function_definition":  true,
-		"class_specifier":      true,
-		"struct_specifier":     true,
-		"enum_specifier":       true,
-		"union_specifier":      true,
-		"namespace_definition": true,
-		"template_declaration": true,
-	},
-	"rust": {
-		"function_item":    true,
-		"struct_item":      true,
-		"impl_item":        true,
-		"trait_item":       true,
-		"enum_item":        true,
-		"mod_item":         true,
-		"type_item":        true,
-		"macro_definition": true,
-	},
 }
 
-// kindByType maps an AST node type to a short human-readable symbol kind.
+// kindByType maps an AST node type to a short human-readable symbol kind for
+// Python, Go, JavaScript, and TypeScript/TSX declarations.
 var kindByType = map[string]string{
 	"function_declaration":           "function",
 	"generator_function_declaration": "function",
 	"function_definition":            "function",
-	"function_item":                  "function",
 	"method_declaration":             "method",
 	"method_definition":              "method",
-	"constructor_declaration":        "constructor",
 	"class_declaration":              "class",
 	"abstract_class_declaration":     "class",
 	"class_definition":               "class",
-	"class_specifier":                "class",
-	"struct_specifier":               "struct",
-	"struct_item":                    "struct",
 	"interface_declaration":          "interface",
-	"trait_item":                     "trait",
-	"impl_item":                      "impl",
 	"enum_declaration":               "enum",
-	"enum_item":                      "enum",
-	"enum_specifier":                 "enum",
-	"union_specifier":                "union",
-	"record_declaration":             "record",
 	"type_declaration":               "type",
 	"type_alias_declaration":         "type",
-	"type_item":                      "type",
-	"type_definition":                "type",
-	"namespace_definition":           "namespace",
-	"mod_item":                       "module",
-	"macro_definition":               "macro",
 	"lexical_declaration":            "binding",
 	"variable_declaration":           "binding",
 }
 
-// astChunks parses source with the given grammar and returns chunks aligned to
-// top-level declaration boundaries. langLabel selects the significant node-type
-// set. It returns nil on parse failure or an empty tree so the caller can fall
-// back to line-window chunking.
-func astChunks(source []byte, lang *sitter.Language, langLabel string, cfg config.Config) []chunkPiece {
-	parser := sitter.NewParser()
-	parser.SetLanguage(lang)
-	tree, err := parser.ParseCtx(context.Background(), nil, source)
+// astChunks parses source with the given pure-Go grammar and returns chunks
+// aligned to top-level declaration boundaries. It returns nil on parse failure
+// or an empty tree so the caller falls back to line-window chunking.
+func astChunks(source []byte, lang *gotreesitter.Language, langLabel string, cfg config.Config) []chunkPiece {
+	parser := gotreesitter.NewParser(lang)
+	tree, err := parser.Parse(source)
 	if err != nil || tree == nil {
 		return nil
 	}
-	defer tree.Close()
+	defer tree.Release()
 
 	root := tree.RootNode()
 	if root == nil || root.NamedChildCount() == 0 {
@@ -177,7 +129,7 @@ func astChunks(source []byte, lang *sitter.Language, langLabel string, cfg confi
 
 	var pieces []chunkPiece
 	// buffer accumulates consecutive non-significant top-level nodes so leading
-	// imports and stray statements still get indexed.
+	// imports and stray statements still get indexed together.
 	var buf []string
 	bufStart, bufEnd := 0, 0
 	flush := func() {
@@ -191,25 +143,29 @@ func astChunks(source []byte, lang *sitter.Language, langLabel string, cfg confi
 		buf = nil
 	}
 
-	count := int(root.NamedChildCount())
+	// Walk every top-level named child: emit significant declarations as their
+	// own chunks (splitting oversized ones while preserving symbol metadata), and
+	// buffer non-significant nodes until the next declaration or EOF.
+	count := root.NamedChildCount()
 	for i := 0; i < count; i++ {
 		node := root.NamedChild(i)
 		if node == nil {
 			continue
 		}
-		nodeType := node.Type()
+		nodeType := node.Type(lang)
 		startLine := int(node.StartPoint().Row) + 1
 		endLine := endLineOf(node)
 
 		if sig[nodeType] {
 			flush()
-			target := unwrapDeclaration(node)
-			symbol := symbolName(target, source)
-			kind := kindByType[target.Type()]
+			target := unwrapDeclaration(node, lang)
+			targetType := target.Type(lang)
+			symbol := symbolName(target, lang, source)
+			kind := kindByType[targetType]
 			if kind == "" {
 				kind = kindByType[nodeType]
 			}
-			text := node.Content(source)
+			text := node.Text(source)
 			maxChars := cfg.ChunkSize * 6
 			if len(text) > maxChars && maxChars > 0 {
 				// Split a very large declaration but keep its symbol on each
@@ -235,12 +191,12 @@ func astChunks(source []byte, lang *sitter.Language, langLabel string, cfg confi
 			continue
 		}
 
-		// Non-significant: accumulate into the buffer.
+		// Non-significant node: accumulate into the buffer.
 		if len(buf) == 0 {
 			bufStart = startLine
 		}
 		bufEnd = endLine
-		buf = append(buf, node.Content(source))
+		buf = append(buf, node.Text(source))
 	}
 	flush()
 	return pieces
@@ -248,16 +204,16 @@ func astChunks(source []byte, lang *sitter.Language, langLabel string, cfg confi
 
 // unwrapDeclaration digs through wrapper nodes (Python decorators, JS/TS export
 // statements) to the underlying declaration so we tag the real symbol.
-func unwrapDeclaration(node *sitter.Node) *sitter.Node {
-	switch node.Type() {
+func unwrapDeclaration(node *gotreesitter.Node, lang *gotreesitter.Language) *gotreesitter.Node {
+	switch node.Type(lang) {
 	case "decorated_definition", "export_statement":
-		count := int(node.NamedChildCount())
+		count := node.NamedChildCount()
 		for i := 0; i < count; i++ {
 			child := node.NamedChild(i)
 			if child == nil {
 				continue
 			}
-			if kindByType[child.Type()] != "" {
+			if kindByType[child.Type(lang)] != "" {
 				return child
 			}
 		}
@@ -266,24 +222,24 @@ func unwrapDeclaration(node *sitter.Node) *sitter.Node {
 }
 
 // symbolName extracts the declared identifier from a declaration node. It first
-// tries the grammar's "name" field, then falls back to the first identifier-like
-// named child.
-func symbolName(node *sitter.Node, source []byte) string {
+// checks the grammar's "name" field, then falls back to the first
+// identifier-like named child.
+func symbolName(node *gotreesitter.Node, lang *gotreesitter.Language, source []byte) string {
 	if node == nil {
 		return ""
 	}
-	if named := node.ChildByFieldName("name"); named != nil {
-		return strings.TrimSpace(named.Content(source))
+	if named := node.ChildByFieldName("name", lang); named != nil {
+		return strings.TrimSpace(named.Text(source))
 	}
-	count := int(node.NamedChildCount())
+	count := node.NamedChildCount()
 	for i := 0; i < count; i++ {
 		child := node.NamedChild(i)
 		if child == nil {
 			continue
 		}
-		switch child.Type() {
+		switch child.Type(lang) {
 		case "identifier", "type_identifier", "field_identifier", "constant", "name":
-			return strings.TrimSpace(child.Content(source))
+			return strings.TrimSpace(child.Text(source))
 		}
 	}
 	return ""
@@ -291,8 +247,8 @@ func symbolName(node *sitter.Node, source []byte) string {
 
 // endLineOf returns the 1-based inclusive last line covered by a node. When a
 // node ends exactly at a line boundary (column 0) its content stops on the
-// previous line, so we do not count the boundary line.
-func endLineOf(node *sitter.Node) int {
+// previous line, so we do not count the trailing boundary line.
+func endLineOf(node *gotreesitter.Node) int {
 	end := node.EndPoint()
 	if end.Column == 0 && end.Row > node.StartPoint().Row {
 		return int(end.Row)

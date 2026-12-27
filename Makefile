@@ -1,7 +1,7 @@
 # DocuMind (Go) build targets.
 #
-# Prerequisites: Go 1.24+ and a C compiler (cgo), required by the tree-sitter
-# grammars used for code-aware chunking.
+# Prerequisites: Go 1.24+. Pure Go build (CGO_ENABLED=0); no C compiler is
+# required after switching to gotreesitter.
 
 BINARY := bin/documind
 PKG := ./...
@@ -17,7 +17,7 @@ PREFIX ?= $(HOME)/.local
 .PHONY: build test lint tidy run clean install
 
 build:
-	CGO_ENABLED=1 go build -ldflags "$(LDFLAGS)" -o $(BINARY) ./cmd/documind
+	CGO_ENABLED=0 go build -tags grammar_set_core -ldflags "$(LDFLAGS)" -o $(BINARY) ./cmd/documind
 
 # install a from-source build onto PATH. Override target dir with PREFIX, e.g.
 #   sudo make install PREFIX=/usr/local
@@ -28,7 +28,7 @@ install: build
 	@case ":$$PATH:" in *":$(PREFIX)/bin:"*) ;; *) echo "Note: add $(PREFIX)/bin to your PATH.";; esac
 
 test:
-	CGO_ENABLED=1 go test $(PKG)
+	CGO_ENABLED=0 go test -tags grammar_set_core $(PKG)
 
 lint:
 	go vet $(PKG)

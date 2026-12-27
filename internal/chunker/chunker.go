@@ -187,8 +187,10 @@ func ChunksForFile(rec FileRecord, cfg config.Config) []Chunk {
 		return nil
 	}
 
+	// Select the AST grammar by file path so .tsx files use the TSX grammar
+	// while keeping rec.Language labeled "typescript" for storage and search.
 	var pieces []chunkPiece
-	if lang, ok := treeSitterLang(rec.Language); ok {
+	if lang, ok := GrammarForPath(rec.Path); ok {
 		pieces = astChunks([]byte(text), lang, rec.Language, cfg)
 	}
 	if len(pieces) == 0 {
