@@ -1,5 +1,6 @@
 // Package cli wires the Cobra command tree for the documind binary. Each
-// subcommand lives in its own file (index, search, reset).
+// subcommand lives in its own file (index, search, symbol, reset, serve).
+// Passing a path directly (`documind .`) invokes `serve`.
 package cli
 
 import (
@@ -14,22 +15,36 @@ import (
 // builds and is overridden at build time via -ldflags "-X ...cli.Version=vX.Y.Z".
 var Version = "dev"
 
-// NewRootCmd builds the root command with index, search, and reset attached.
+// NewRootCmd builds the root command with index, search, symbol, reset, and
+// serve attached. Passing a path argument runs serve directly.
 func NewRootCmd() *cobra.Command {
+	host := defaultHost
+	port := defaultPort
+
 	root := &cobra.Command{
-		Use:           "documind",
-		Short:         "Fast, local keyword search for your codebase.",
-		Long:          "DocuMind: local AST-aware code indexing and keyword search with no API key required.",
+		Use:           "documind [path]",
+		Short:         "Local code indexing, search, call graph, and HTTP API.",
+		Long:          "DocuMind: local AST-aware code indexing, keyword search, call graph, and JSON API with no API key required.",
+		Args:          cobra.MaximumNArgs(1),
 		SilenceUsage:  true,
 		SilenceErrors: true,
 		Version:       Version,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			if len(args) == 0 {
+				return cmd.Help()
+			}
+			return runServe(args[0], host, port)
+		},
 	}
+	root.Flags().StringVar(&host, "host", defaultHost, "Host address to bind when running `documind <path>`.")
+	root.Flags().IntVar(&port, "port", defaultPort, "Port to listen on when running `documind <path>`.")
 
 	root.AddCommand(
 		newIndexCmd(),
 		newResetCmd(),
 		newSearchCmd(),
 		newSymbolCmd(),
+		newServeCmd(),
 	)
 	return root
 }

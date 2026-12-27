@@ -120,6 +120,7 @@ type SearchRow struct {
 
 // SymbolRow is a declared function, method, class, or type stored in SQLite.
 type SymbolRow struct {
+	ID        int64
 	Name      string
 	Kind      string
 	RelPath   string
@@ -413,7 +414,7 @@ func (d *DB) InsertImports(imports []ImportRow) error {
 // AllSymbols returns every stored symbol ordered by file and line.
 func (d *DB) AllSymbols() ([]SymbolRow, error) {
 	rows, err := d.sql.Query(
-		"SELECT name, kind, rel_path, start_line, end_line, parent, pkg FROM symbols ORDER BY rel_path, start_line",
+		"SELECT id, name, kind, rel_path, start_line, end_line, parent, pkg FROM symbols ORDER BY rel_path, start_line",
 	)
 	if err != nil {
 		return nil, err
@@ -422,10 +423,34 @@ func (d *DB) AllSymbols() ([]SymbolRow, error) {
 	var out []SymbolRow
 	for rows.Next() {
 		var s SymbolRow
-		if err := rows.Scan(&s.Name, &s.Kind, &s.RelPath, &s.StartLine, &s.EndLine, &s.Parent, &s.Pkg); err != nil {
+		if err := rows.Scan(&s.ID, &s.Name, &s.Kind, &s.RelPath, &s.StartLine, &s.EndLine, &s.Parent, &s.Pkg); err != nil {
 			return nil, err
 		}
 		out = append(out, s)
+	}
+	return out, rows.Err()
+}
+
+// ChunksForRange returns indexed chunks in relPath that overlap
+// [startLine, endLine], ordered by start_line. Used by the HTTP server so
+// source code is read strictly from the SQLite index.
+func (d *DB) ChunksForRange(relPath string, startLine, endLine int) ([]ChunkRow, error) {
+	rows, err := d.sql.Query(
+		"SELECT chunk_id, rel_path, file_hash, language, start_line, end_line, symbol, symbol_kind, text "+
+			"FROM chunks WHERE rel_path = ? AND end_line >= ? AND start_line <= ? ORDER BY start_line",
+		relPath, startLine, endLine,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []ChunkRow
+	for rows.Next() {
+		r, err := scanChunk(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, r)
 	}
 	return out, rows.Err()
 }
