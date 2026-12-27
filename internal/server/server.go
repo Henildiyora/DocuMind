@@ -33,8 +33,10 @@ type Server struct {
 	calls         []store.CallRow
 }
 
-// searchResultItem is one row returned by GET /api/search?q=.
+// searchResultItem is one row returned by GET /api/search?q=. Type is
+// "symbol" (with a numeric symbol ID) or "text" (with a chunk ID).
 type searchResultItem struct {
+	Type      string `json:"type"`
 	ID        string `json:"id"`
 	Symbol    string `json:"symbol"`
 	Kind      string `json:"kind"`
@@ -42,6 +44,16 @@ type searchResultItem struct {
 	StartLine int    `json:"start_line"`
 	EndLine   int    `json:"end_line"`
 	Preview   string `json:"preview"`
+}
+
+// chunkResponse is returned by GET /api/chunk?id=.
+type chunkResponse struct {
+	ID        string `json:"id"`
+	File      string `json:"file"`
+	StartLine int    `json:"start_line"`
+	EndLine   int    `json:"end_line"`
+	Language  string `json:"language"`
+	Code      string `json:"code"`
 }
 
 type searchResponse struct {
@@ -147,18 +159,19 @@ func New(root string, db *store.DB, cfg config.Config, facts structural.Facts) (
 	return s, nil
 }
 
-// Handler returns the http.Handler serving /api/search, /api/symbol, and
-// /api/overview.
+// Handler returns the http.Handler serving /api/search, /api/symbol,
+// /api/chunk, and /api/overview.
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /api/search", s.handleSearch)
 	mux.HandleFunc("GET /api/symbol", s.handleSymbol)
+	mux.HandleFunc("GET /api/chunk", s.handleChunk)
 	mux.HandleFunc("GET /api/overview", s.handleOverview)
 	return mux
 }
 
-// handleSearch runs FTS5 keyword search and returns ranked snippets with
-// symbol IDs when available so callers can follow up via /api/symbol?id=.
+// handleSearch runs symbol + FTS5 search and returns typed results: "symbol"
+// with a numeric symbol ID, or "text" with a chunk ID (never mixed).
 func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request) {
 	q := strings.TrimSpace(r.URL.Query().Get("q"))
 	if q == "" {
@@ -170,15 +183,18 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
 	}
-	hits = search.Refine(hits, q, s.cfg)
 
 	results := make([]searchResultItem, 0, len(hits))
 	for _, h := range hits {
 		id := h.ChunkID
-		if symID := s.findSymbolID(h.RelPath, h.Symbol, h.StartLine, h.EndLine); symID != 0 {
-			id = strconv.FormatInt(symID, 10)
+		typ := h.Type
+		if typ == search.TypeSymbol {
+			id = strconv.FormatInt(h.SymbolID, 10)
+		} else {
+			typ = search.TypeText
 		}
 		results = append(results, searchResultItem{
+			Type:      typ,
 			ID:        id,
 			Symbol:    h.Symbol,
 			Kind:      h.SymbolKind,
@@ -189,6 +205,32 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request) {
 		})
 	}
 	writeJSON(w, http.StatusOK, searchResponse{Query: q, Results: results})
+}
+
+// handleChunk returns one indexed chunk's file, line range, language, and code.
+func (s *Server) handleChunk(w http.ResponseWriter, r *http.Request) {
+	id := strings.TrimSpace(r.URL.Query().Get("id"))
+	if id == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "missing chunk id"})
+		return
+	}
+	ch, ok, err := s.db.ChunkByID(id)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	if !ok {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "chunk not found"})
+		return
+	}
+	writeJSON(w, http.StatusOK, chunkResponse{
+		ID:        ch.ChunkID,
+		File:      ch.RelPath,
+		StartLine: ch.StartLine,
+		EndLine:   ch.EndLine,
+		Language:  ch.Language,
+		Code:      ch.Text,
+	})
 }
 
 // handleSymbol returns one symbol's indexed source code, leading comment,
@@ -369,7 +411,7 @@ func computeTopFunctions(
 	}
 
 	for _, call := range allCalls {
-		if isTestPath(call.CallerFile) {
+		if search.IsTestPath(call.CallerFile) {
 			continue
 		}
 		for _, link := range navigation.LinkCall(call, symbolsByName, importsByFile) {
@@ -377,7 +419,7 @@ func computeTopFunctions(
 				continue
 			}
 			t := link.Target
-			if (t.Kind != "function" && t.Kind != "method") || isTestPath(t.RelPath) {
+			if (t.Kind != "function" && t.Kind != "method") || search.IsTestPath(t.RelPath) {
 				continue
 			}
 			key := strconv.FormatInt(t.ID, 10) + "|" + call.CallerFile + "|" + strconv.Itoa(call.CallerLine)
@@ -414,18 +456,6 @@ func computeTopFunctions(
 		items = items[:10]
 	}
 	return items
-}
-
-func isTestPath(relPath string) bool {
-	p := strings.ToLower(filepath.ToSlash(relPath))
-	base := filepath.Base(p)
-	return strings.HasSuffix(p, "_test.go") ||
-		(strings.HasPrefix(base, "test_") && strings.HasSuffix(base, ".py")) ||
-		strings.HasSuffix(base, "_test.py") ||
-		strings.Contains("/"+p, "/tests/") ||
-		strings.Contains("/"+p, "/test/") ||
-		strings.Contains(base, ".test.") ||
-		strings.Contains(base, ".spec.")
 }
 
 func isCommentLine(line string) bool {

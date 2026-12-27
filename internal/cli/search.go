@@ -52,7 +52,6 @@ func newSearchCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			hits = search.Refine(hits, query, cfg)
 			if len(hits) == 0 {
 				cliui.Warn("No matches.")
 				return nil
@@ -69,12 +68,19 @@ func newSearchCmd() *cobra.Command {
 	return cmd
 }
 
-// printHits renders ranked search hits with their BM25 rank and optional code.
+// printHits renders ranked search hits with their type ("symbol" or "text"),
+// ID, rank/score, and optional code preview.
 func printHits(hits []search.SearchHit, cfg config.Config, showCode bool) {
 	for i, h := range hits {
-		bm25 := "--"
+		tag := h.Type
+		if tag == "" {
+			tag = search.TypeText
+		}
+		meta := tag
 		if h.BM25Rank > 0 {
-			bm25 = fmt.Sprintf("bm25#%d", h.BM25Rank)
+			meta = fmt.Sprintf("%s, bm25#%d, score=%.4f", tag, h.BM25Rank, h.Score)
+		} else {
+			meta = fmt.Sprintf("%s id=%d, score=%.4f", tag, h.SymbolID, h.Score)
 		}
 		sym := ""
 		if h.Symbol != "" {
@@ -85,7 +91,7 @@ func printHits(hits []search.SearchHit, cfg config.Config, showCode bool) {
 			cliui.Green(h.RelPath),
 			cliui.Cyan(fmt.Sprintf("%d-%d", h.StartLine, h.EndLine)),
 			sym,
-			cliui.Dim(fmt.Sprintf("(%s, score=%.4f)", bm25, h.Score)),
+			cliui.Dim("("+meta+")"),
 		)
 		if showCode {
 			fmt.Fprintln(os.Stdout, search.FormatSnippet(h, cfg))

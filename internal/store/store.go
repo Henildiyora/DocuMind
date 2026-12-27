@@ -455,6 +455,62 @@ func (d *DB) ChunksForRange(relPath string, startLine, endLine int) ([]ChunkRow,
 	return out, rows.Err()
 }
 
+// ChunkByID returns a single chunk row by its chunk_id. Returns (zero, false, nil)
+// when not found.
+func (d *DB) ChunkByID(chunkID string) (ChunkRow, bool, error) {
+	rows, err := d.sql.Query(
+		"SELECT chunk_id, rel_path, file_hash, language, start_line, end_line, symbol, symbol_kind, text "+
+			"FROM chunks WHERE chunk_id = ? LIMIT 1",
+		chunkID,
+	)
+	if err != nil {
+		return ChunkRow{}, false, err
+	}
+	defer rows.Close()
+	if !rows.Next() {
+		return ChunkRow{}, false, rows.Err()
+	}
+	r, err := scanChunk(rows)
+	if err != nil {
+		return ChunkRow{}, false, err
+	}
+	return r, true, rows.Err()
+}
+
+// SearchSymbols finds symbols (including methods nested inside classes) whose
+// name matches query case-insensitively. Exact matches are ordered first.
+func (d *DB) SearchSymbols(query string, limit int) ([]SymbolRow, error) {
+	q := strings.TrimSpace(query)
+	if q == "" || limit <= 0 {
+		return nil, nil
+	}
+	// Escape LIKE wildcards so underscores (e.g. url_for) match literally.
+	escaped := strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`).Replace(q)
+	pattern := "%" + escaped + "%"
+	rows, err := d.sql.Query(
+		"SELECT id, name, kind, rel_path, start_line, end_line, parent, pkg "+
+			"FROM symbols "+
+			"WHERE LOWER(name) LIKE LOWER(?) ESCAPE '\\' "+
+			"ORDER BY CASE WHEN LOWER(name) = LOWER(?) THEN 0 ELSE 1 END, "+
+			"LENGTH(name) ASC, rel_path ASC, start_line ASC "+
+			"LIMIT ?",
+		pattern, q, limit,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []SymbolRow
+	for rows.Next() {
+		var s SymbolRow
+		if err := rows.Scan(&s.ID, &s.Name, &s.Kind, &s.RelPath, &s.StartLine, &s.EndLine, &s.Parent, &s.Pkg); err != nil {
+			return nil, err
+		}
+		out = append(out, s)
+	}
+	return out, rows.Err()
+}
+
 // AllImports returns every stored explicit named import.
 func (d *DB) AllImports() ([]ImportRow, error) {
 	rows, err := d.sql.Query("SELECT rel_path, local_name, imported_name, source FROM imports")

@@ -1,7 +1,8 @@
-// Package search implements local keyword retrieval over SQLite FTS5
-// (trigram tokenizer, BM25 ranking) with re-ranking that boosts filename
-// matches and demotes generated artifacts. All ranking logic is pure and
-// unit-testable.
+// Package search implements local retrieval over SQLite symbols (including
+// methods nested inside classes) and FTS5 trigram chunks, with re-ranking that
+// prioritizes exact symbol matches (case-insensitive), keeps source files
+// ahead of similarly-scored test files, boosts filename matches, and demotes
+// generated artifacts.
 package search
 
 import (
@@ -15,9 +16,18 @@ import (
 	"github.com/Henildiyora/DocuMind/internal/store"
 )
 
-// SearchHit is a single ranked retrieval result.
+// Result type labels distinguishing symbol IDs from chunk IDs.
+const (
+	TypeSymbol = "symbol"
+	TypeText   = "text"
+)
+
+// SearchHit is a single ranked retrieval result. Type is either TypeSymbol
+// (with SymbolID set) or TypeText (with ChunkID set).
 type SearchHit struct {
-	ChunkID    string
+	Type       string // "symbol" or "text"
+	SymbolID   int64  // populated when Type == "symbol"
+	ChunkID    string // populated when Type == "text"
 	RelPath    string
 	Language   string
 	StartLine  int
@@ -26,7 +36,7 @@ type SearchHit struct {
 	SymbolKind string
 	Text       string
 	Score      float64
-	BM25Rank   int // 1-based rank in FTS5 BM25 results
+	BM25Rank   int // 1-based rank in FTS5 BM25 results (0 for symbol-table hits)
 }
 
 // Retriever bundles the SQLite store and config needed for local search.
@@ -35,30 +45,71 @@ type Retriever struct {
 	Cfg config.Config
 }
 
-// Search queries SQLite FTS5 using BM25 ranking and returns up to topK hits.
+// Search queries both the symbols table (so methods inside classes are always
+// findable with their own symbol ID) and SQLite FTS5 chunks, returning up to
+// topK refined hits.
 func (r *Retriever) Search(_ context.Context, query string, topK int) ([]SearchHit, error) {
 	k := topK
 	if k <= 0 {
 		k = r.Cfg.TopK
 	}
-	// Over-fetch slightly so filename boosting and artifact demotion in Refine
-	// can promote better matches into the final topK.
 	pool := k * 4
 	if pool < 20 {
 		pool = 20
 	}
 
+	syms, err := r.DB.SearchSymbols(query, pool)
+	if err != nil {
+		return nil, err
+	}
 	rows, err := r.DB.SearchFTS(query, pool)
 	if err != nil {
 		return nil, err
 	}
-	if len(rows) == 0 {
+	if len(syms) == 0 && len(rows) == 0 {
 		return nil, nil
 	}
 
-	hits := make([]SearchHit, 0, len(rows))
-	for i, row := range rows {
+	// Track symbol hits by location so matching top-level chunks are not
+	// returned twice as separate "text" hits.
+	type symLoc struct {
+		file string
+		name string
+	}
+	symSeen := make(map[symLoc]bool, len(syms))
+	hits := make([]SearchHit, 0, len(syms)+len(rows))
+	qLower := strings.ToLower(strings.TrimSpace(query))
+
+	for _, s := range syms {
+		symSeen[symLoc{file: s.RelPath, name: s.Name}] = true
+		preview := r.symbolPreview(s)
+		// Base score puts exact matches on top naturally while leaving substring
+		// matches comparable to BM25 chunk hits.
+		score := 8.0
+		if strings.ToLower(s.Name) == qLower {
+			score = 20.0
+		} else if strings.HasPrefix(strings.ToLower(s.Name), qLower) {
+			score = 12.0
+		}
 		hits = append(hits, SearchHit{
+			Type:       TypeSymbol,
+			SymbolID:   s.ID,
+			RelPath:    s.RelPath,
+			StartLine:  s.StartLine,
+			EndLine:    s.EndLine,
+			Symbol:     s.Name,
+			SymbolKind: s.Kind,
+			Text:       preview,
+			Score:      score,
+		})
+	}
+
+	for i, row := range rows {
+		if row.Symbol != "" && symSeen[symLoc{file: row.RelPath, name: row.Symbol}] {
+			continue
+		}
+		hits = append(hits, SearchHit{
+			Type:       TypeText,
 			ChunkID:    row.ChunkID,
 			RelPath:    row.RelPath,
 			Language:   row.Language,
@@ -71,10 +122,37 @@ func (r *Retriever) Search(_ context.Context, query string, topK int) ([]SearchH
 			BM25Rank:   i + 1,
 		})
 	}
+
+	hits = Refine(hits, query, r.Cfg)
 	if len(hits) > k {
 		hits = hits[:k]
 	}
 	return hits, nil
+}
+
+// symbolPreview slices a symbol's own lines from overlapping SQLite chunks so
+// methods inside classes show their own definition instead of the class header.
+func (r *Retriever) symbolPreview(sym store.SymbolRow) string {
+	chunks, err := r.DB.ChunksForRange(sym.RelPath, sym.StartLine, sym.EndLine)
+	if err != nil || len(chunks) == 0 {
+		return ""
+	}
+	lines := map[int]string{}
+	for _, ch := range chunks {
+		for i, line := range strings.Split(ch.Text, "\n") {
+			ln := ch.StartLine + i
+			if _, exists := lines[ln]; !exists {
+				lines[ln] = line
+			}
+		}
+	}
+	var out []string
+	for ln := sym.StartLine; ln <= sym.EndLine && len(out) < 12; ln++ {
+		if text, ok := lines[ln]; ok {
+			out = append(out, text)
+		}
+	}
+	return strings.Join(out, "\n")
 }
 
 // ------------------------------------------------------------ re-ranking
@@ -97,6 +175,19 @@ func IsArtifactPath(relPath string) bool {
 		}
 	}
 	return false
+}
+
+// IsTestPath reports whether a project-relative path belongs to a test file.
+func IsTestPath(relPath string) bool {
+	p := strings.ToLower(filepath.ToSlash(relPath))
+	base := filepath.Base(p)
+	return strings.HasSuffix(p, "_test.go") ||
+		(strings.HasPrefix(base, "test_") && strings.HasSuffix(base, ".py")) ||
+		strings.HasSuffix(base, "_test.py") ||
+		strings.Contains("/"+p, "/tests/") ||
+		strings.Contains("/"+p, "/test/") ||
+		strings.Contains(base, ".test.") ||
+		strings.Contains(base, ".spec.")
 }
 
 // DemoteArtifactPaths pushes generated_reports / report.json chunks far below
@@ -180,15 +271,44 @@ func FilterByThreshold(hits []SearchHit, ratio float64) []SearchHit {
 	return kept
 }
 
-// Refine applies artifact demotion, filename boosting, then threshold filtering.
+// Refine applies artifact demotion, filename boosting, threshold filtering,
+// exact symbol-name priority (case-insensitive), and gentle source-over-test
+// ordering so tests remain visible and exact test-name queries still rank first.
 func Refine(hits []SearchHit, query string, cfg config.Config) []SearchHit {
 	hits = DemoteArtifactPaths(hits)
 	hits = BoostFilenameMatches(hits, query)
 	filtered := FilterByThreshold(hits, cfg.MinScoreRatio)
 	if len(filtered) == 0 {
-		return hits
+		filtered = hits
 	}
-	return filtered
+
+	// Copy before final priority sort:
+	//   1. Exact symbol name match (case-insensitive) always comes first.
+	//   2. Source files come before test files with similar scores.
+	out := make([]SearchHit, len(filtered))
+	copy(out, filtered)
+	q := strings.TrimSpace(query)
+	for i := range out {
+		if IsTestPath(out[i].RelPath) {
+			out[i].Score *= 0.5
+		}
+	}
+	sort.SliceStable(out, func(i, j int) bool {
+		ei := q != "" && strings.EqualFold(out[i].Symbol, q)
+		ej := q != "" && strings.EqualFold(out[j].Symbol, q)
+		if ei != ej {
+			return ei
+		}
+		if ei && ej {
+			ti := IsTestPath(out[i].RelPath)
+			tj := IsTestPath(out[j].RelPath)
+			if ti != tj {
+				return !ti
+			}
+		}
+		return out[i].Score > out[j].Score
+	})
+	return out
 }
 
 func rescore(hits []SearchHit, fn func(SearchHit) float64) []SearchHit {
