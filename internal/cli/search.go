@@ -1,3 +1,5 @@
+// File search.go implements the `documind search` command for local keyword
+// search over an indexed project.
 package cli
 
 import (
@@ -12,6 +14,7 @@ import (
 	"github.com/spf13/cobra"
 )
 
+// newSearchCmd builds the `search` Cobra subcommand.
 func newSearchCmd() *cobra.Command {
 	var path string
 	var k int
@@ -19,8 +22,8 @@ func newSearchCmd() *cobra.Command {
 
 	cmd := &cobra.Command{
 		Use:   "search <query>",
-		Short: "Hybrid keyword + vector search over the project index.",
-		Long:  "Fast, zero-config hybrid search (keyword + optional dense vectors). No LLM required.",
+		Short: "Keyword search over the project index.",
+		Long:  "Fast, local keyword search over indexed files and symbols.",
 		Args:  cobra.ArbitraryArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			query := strings.TrimSpace(strings.Join(args, " "))
@@ -66,16 +69,12 @@ func newSearchCmd() *cobra.Command {
 	return cmd
 }
 
-// printHits renders ranked search hits with per-source ranks and optional code.
+// printHits renders ranked search hits with their BM25 rank and optional code.
 func printHits(hits []search.SearchHit, cfg config.Config, showCode bool) {
 	for i, h := range hits {
 		bm25 := "--"
 		if h.BM25Rank > 0 {
 			bm25 = fmt.Sprintf("bm25#%d", h.BM25Rank)
-		}
-		vec := "--"
-		if h.VectorRank > 0 {
-			vec = fmt.Sprintf("vec#%d", h.VectorRank)
 		}
 		sym := ""
 		if h.Symbol != "" {
@@ -86,7 +85,7 @@ func printHits(hits []search.SearchHit, cfg config.Config, showCode bool) {
 			cliui.Green(h.RelPath),
 			cliui.Cyan(fmt.Sprintf("%d-%d", h.StartLine, h.EndLine)),
 			sym,
-			cliui.Dim(fmt.Sprintf("(%s, %s, rrf=%.4f)", bm25, vec, h.Score)),
+			cliui.Dim(fmt.Sprintf("(%s, score=%.4f)", bm25, h.Score)),
 		)
 		if showCode {
 			fmt.Fprintln(os.Stdout, search.FormatSnippet(h, cfg))

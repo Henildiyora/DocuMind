@@ -1,8 +1,6 @@
-// Package search implements hybrid retrieval: keyword (bleve) and dense vectors
-// (chromem-go) fused with Reciprocal Rank Fusion, followed by re-ranking that
-// boosts filename matches and demotes generated artifacts. All ranking logic is
-// pure and unit-testable; the LLM is never involved here (it only phrases the
-// final answer, in a separate call site).
+// Package search implements local keyword retrieval (Bleve) with Reciprocal
+// Rank Fusion helpers and re-ranking that boosts filename matches and demotes
+// generated artifacts. All ranking logic is pure and unit-testable.
 package search
 
 import (
@@ -10,14 +8,11 @@ import (
 	"path/filepath"
 	"regexp"
 	"sort"
-	"strconv"
 	"strings"
 
 	"github.com/Henildiyora/DocuMind/internal/config"
 	"github.com/Henildiyora/DocuMind/internal/kwindex"
-	"github.com/Henildiyora/DocuMind/internal/ollama"
 	"github.com/Henildiyora/DocuMind/internal/store"
-	"github.com/Henildiyora/DocuMind/internal/vectorstore"
 )
 
 // SearchHit is a single ranked retrieval result.
@@ -32,17 +27,13 @@ type SearchHit struct {
 	Text       string
 	Score      float64
 	BM25Rank   int // 1-based rank in keyword results, 0 if absent
-	VectorRank int // 1-based rank in vector results, 0 if absent
 }
 
-// Retriever bundles the stores needed to answer a query. The Ollama client is
-// optional: when nil or unreachable, retrieval degrades to keyword-only.
+// Retriever bundles the stores needed for local keyword search.
 type Retriever struct {
-	DB     *store.DB
-	KW     *kwindex.Index
-	Vec    *vectorstore.Store
-	Client *ollama.Client // may be nil
-	Cfg    config.Config
+	DB  *store.DB
+	KW  *kwindex.Index
+	Cfg config.Config
 }
 
 // scored is an intermediate fused result.
@@ -82,8 +73,8 @@ func FuseRRF(rankings [][]string, k, topN int) []scored {
 	return fused
 }
 
-// Search runs keyword + vector retrieval and returns RRF-merged hits.
-func (r *Retriever) Search(ctx context.Context, query string, topK int) ([]SearchHit, error) {
+// Search runs keyword retrieval against Bleve and returns ranked hits.
+func (r *Retriever) Search(_ context.Context, query string, topK int) ([]SearchHit, error) {
 	k := topK
 	if k <= 0 {
 		k = r.Cfg.TopK
@@ -97,24 +88,15 @@ func (r *Retriever) Search(ctx context.Context, query string, topK int) ([]Searc
 	if err != nil {
 		return nil, err
 	}
-
-	var vecIDs []string
-	if r.Client != nil && r.Vec != nil && r.Vec.Count() > 0 {
-		if emb, err := r.Client.EmbedQuery(ctx, query); err == nil {
-			vecIDs, _ = r.Vec.Query(ctx, emb, pool)
-		}
-	}
-
-	if len(bm25IDs) == 0 && len(vecIDs) == 0 {
+	if len(bm25IDs) == 0 {
 		return nil, nil
 	}
 
-	fused := FuseRRF([][]string{bm25IDs, vecIDs}, r.Cfg.RRFK, k)
+	fused := FuseRRF([][]string{bm25IDs}, r.Cfg.RRFK, k)
 	return r.hydrate(fused)
 }
 
-// SearchMulti runs Search for each query and fuses the ranked id lists. Used for
-// query rewriting (a normalized query plus alternates).
+// SearchMulti runs Search for each query and fuses the ranked id lists with RRF.
 func (r *Retriever) SearchMulti(ctx context.Context, queries []string, topK int) ([]SearchHit, error) {
 	k := topK
 	if k <= 0 {
@@ -149,6 +131,7 @@ func (r *Retriever) SearchMulti(ctx context.Context, queries []string, topK int)
 	return r.hydrate(fused)
 }
 
+// hydrate loads full chunk rows from SQLite for the fused ranking IDs.
 func (r *Retriever) hydrate(fused []scored) ([]SearchHit, error) {
 	ids := make([]string, len(fused))
 	for i, f := range fused {
@@ -178,9 +161,6 @@ func (r *Retriever) hydrate(fused []scored) ([]SearchHit, error) {
 		if len(f.ranks) > 0 {
 			hit.BM25Rank = f.ranks[0]
 		}
-		if len(f.ranks) > 1 {
-			hit.VectorRank = f.ranks[1]
-		}
 		hits = append(hits, hit)
 	}
 	return hits, nil
@@ -195,7 +175,6 @@ var artifactMarkers = []string{
 }
 
 // IsArtifactPath reports whether a path looks like a generated report dump.
-// Ported from is_artifact_path in query_understand.py.
 func IsArtifactPath(relPath string) bool {
 	p := strings.ToLower(strings.ReplaceAll(relPath, "\\", "/"))
 	if filepath.Base(p) == "report.json" {
@@ -222,8 +201,7 @@ func DemoteArtifactPaths(hits []SearchHit) []SearchHit {
 
 var fileHintRe = regexp.MustCompile(`(?i)\b(docker\s*file|dockerfile|make\s*file|makefile|read\s*me|readme|[\w.-]+\.(?:py|js|ts|tsx|jsx|go|rs|java|md|yml|yaml|toml|json|sh))\b`)
 
-// FilenameHints extracts likely filename tokens from a query. Ported from
-// _filename_hints in query_understand.py.
+// FilenameHints extracts likely filename tokens from a query.
 func FilenameHints(query string) []string {
 	var hints []string
 	for _, m := range fileHintRe.FindAllStringSubmatch(query, -1) {
@@ -238,7 +216,7 @@ func FilenameHints(query string) []string {
 }
 
 // BoostFilenameMatches boosts hits whose basename matches a filename mentioned
-// in the query. Ported from boost_filename_matches in query_understand.py.
+// in the query.
 func BoostFilenameMatches(hits []SearchHit, query string) []SearchHit {
 	hints := FilenameHints(query)
 	if len(hints) == 0 || len(hits) == 0 {
@@ -264,7 +242,7 @@ func BoostFilenameMatches(hits []SearchHit, query string) []SearchHit {
 }
 
 // FilterByThreshold drops hits whose score is below maxScore*ratio, keeping at
-// least the single best hit. Ported from filter_relevant in search.py.
+// least the single best hit.
 func FilterByThreshold(hits []SearchHit, ratio float64) []SearchHit {
 	if len(hits) == 0 {
 		return nil
@@ -310,29 +288,6 @@ func rescore(hits []SearchHit, fn func(SearchHit) float64) []SearchHit {
 	}
 	sort.SliceStable(out, func(i, j int) bool { return out[i].Score > out[j].Score })
 	return out
-}
-
-// HitsToContext concatenates hits into a bounded context string for the LLM.
-func HitsToContext(hits []SearchHit, maxChars int) string {
-	if maxChars <= 0 {
-		maxChars = 8000
-	}
-	var parts []string
-	used := 0
-	for _, h := range hits {
-		lang := h.Language
-		if lang == "text" {
-			lang = ""
-		}
-		header := "### " + h.RelPath + ":" + strconv.Itoa(h.StartLine) + "-" + strconv.Itoa(h.EndLine) + " (" + h.Language + ")"
-		block := header + "\n```" + lang + "\n" + h.Text + "\n```"
-		if used+len(block) > maxChars {
-			break
-		}
-		parts = append(parts, block)
-		used += len(block) + 1
-	}
-	return strings.Join(parts, "\n\n")
 }
 
 // FormatSnippet trims a hit's text for display.

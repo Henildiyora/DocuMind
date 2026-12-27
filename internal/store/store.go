@@ -1,8 +1,6 @@
 // Package store owns the per-project SQLite metadata database. It is the ground
-// truth for file records and chunk text/metadata; the vector and keyword indexes
-// are derived from it. The schema mirrors meta.sqlite from the Python build
-// (files, chunks) with added symbol/symbol_kind/has_vector columns for the Go
-// code-navigation features.
+// truth for file records and chunk text/metadata; the Bleve keyword index is
+// derived from it.
 package store
 
 import (
@@ -31,8 +29,7 @@ CREATE TABLE IF NOT EXISTS chunks (
     end_line    INTEGER NOT NULL,
     symbol      TEXT NOT NULL DEFAULT '',
     symbol_kind TEXT NOT NULL DEFAULT '',
-    text        TEXT NOT NULL,
-    has_vector  INTEGER NOT NULL DEFAULT 0
+    text        TEXT NOT NULL
 );
 
 CREATE INDEX IF NOT EXISTS idx_chunks_rel_path ON chunks(rel_path);
@@ -56,7 +53,6 @@ type ChunkRow struct {
 	Symbol     string
 	SymbolKind string
 	Text       string
-	HasVector  bool
 }
 
 // Open opens (creating if needed) the SQLite database at path and ensures the
@@ -66,7 +62,7 @@ func Open(path string) (*DB, error) {
 	if err != nil {
 		return nil, err
 	}
-	// Serialize writes; the indexer is single-writer but WAL keeps reads fast.
+	// Enable WAL mode so reads remain responsive while indexing writes metadata.
 	if _, err := db.Exec("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;"); err != nil {
 		db.Close()
 		return nil, err
@@ -114,30 +110,20 @@ func (d *DB) UpsertFile(rec chunker.FileRecord) error {
 	return err
 }
 
-// DeleteFiles removes file + chunk rows for the given rel_paths and returns the
-// affected file hashes (so callers can purge derived indexes by hash).
-func (d *DB) DeleteFiles(relPaths []string) ([]string, error) {
-	var hashes []string
+// DeleteFiles removes file and chunk rows for the given rel_paths.
+func (d *DB) DeleteFiles(relPaths []string) error {
 	for _, rel := range relPaths {
-		var hash string
-		err := d.sql.QueryRow("SELECT file_hash FROM files WHERE rel_path = ?", rel).Scan(&hash)
-		if err == nil && hash != "" {
-			hashes = append(hashes, hash)
-		} else if err != nil && err != sql.ErrNoRows {
-			return hashes, err
-		}
 		if _, err := d.sql.Exec("DELETE FROM chunks WHERE rel_path = ?", rel); err != nil {
-			return hashes, err
+			return err
 		}
 		if _, err := d.sql.Exec("DELETE FROM files WHERE rel_path = ?", rel); err != nil {
-			return hashes, err
+			return err
 		}
 	}
-	return hashes, nil
+	return nil
 }
 
-// InsertChunks inserts or replaces chunk rows in a single transaction. New
-// chunks start with has_vector = 0.
+// InsertChunks inserts or replaces chunk rows in a single transaction.
 func (d *DB) InsertChunks(chunks []chunker.Chunk) error {
 	if len(chunks) == 0 {
 		return nil
@@ -148,8 +134,8 @@ func (d *DB) InsertChunks(chunks []chunker.Chunk) error {
 	}
 	stmt, err := tx.Prepare(
 		"INSERT OR REPLACE INTO chunks " +
-			"(chunk_id, rel_path, file_hash, language, start_line, end_line, symbol, symbol_kind, text, has_vector) " +
-			"VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0)",
+			"(chunk_id, rel_path, file_hash, language, start_line, end_line, symbol, symbol_kind, text) " +
+			"VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
 	)
 	if err != nil {
 		tx.Rollback()
@@ -166,36 +152,6 @@ func (d *DB) InsertChunks(chunks []chunker.Chunk) error {
 		}
 	}
 	return tx.Commit()
-}
-
-// MarkVectored flags the given chunk ids as having a dense vector.
-func (d *DB) MarkVectored(chunkIDs []string) error {
-	if len(chunkIDs) == 0 {
-		return nil
-	}
-	tx, err := d.sql.Begin()
-	if err != nil {
-		return err
-	}
-	stmt, err := tx.Prepare("UPDATE chunks SET has_vector = 1 WHERE chunk_id = ?")
-	if err != nil {
-		tx.Rollback()
-		return err
-	}
-	defer stmt.Close()
-	for _, id := range chunkIDs {
-		if _, err := stmt.Exec(id); err != nil {
-			tx.Rollback()
-			return err
-		}
-	}
-	return tx.Commit()
-}
-
-// ChunksWithoutVectors returns chunks that still need embedding (has_vector = 0).
-// Used to backfill vectors once Ollama becomes available.
-func (d *DB) ChunksWithoutVectors() ([]ChunkRow, error) {
-	return d.queryChunks("WHERE has_vector = 0")
 }
 
 // AllChunks returns every chunk ordered by path then start line.
@@ -215,7 +171,7 @@ func (d *DB) ChunksByIDs(ids []string) (map[string]ChunkRow, error) {
 		args[i] = id
 	}
 	rows, err := d.sql.Query(
-		"SELECT chunk_id, rel_path, file_hash, language, start_line, end_line, symbol, symbol_kind, text, has_vector "+
+		"SELECT chunk_id, rel_path, file_hash, language, start_line, end_line, symbol, symbol_kind, text "+
 			"FROM chunks WHERE chunk_id IN ("+placeholders+")",
 		args...,
 	)
@@ -240,15 +196,8 @@ func (d *DB) CountChunks() (int, error) {
 	return n, err
 }
 
-// CountVectored returns how many chunks have a dense vector.
-func (d *DB) CountVectored() (int, error) {
-	var n int
-	err := d.sql.QueryRow("SELECT COUNT(*) FROM chunks WHERE has_vector = 1").Scan(&n)
-	return n, err
-}
-
 func (d *DB) queryChunks(clause string) ([]ChunkRow, error) {
-	q := "SELECT chunk_id, rel_path, file_hash, language, start_line, end_line, symbol, symbol_kind, text, has_vector FROM chunks " + clause
+	q := "SELECT chunk_id, rel_path, file_hash, language, start_line, end_line, symbol, symbol_kind, text FROM chunks " + clause
 	rows, err := d.sql.Query(q)
 	if err != nil {
 		return nil, err
@@ -267,35 +216,9 @@ func (d *DB) queryChunks(clause string) ([]ChunkRow, error) {
 
 func scanChunk(rows *sql.Rows) (ChunkRow, error) {
 	var r ChunkRow
-	var hasVec int
 	err := rows.Scan(
 		&r.ChunkID, &r.RelPath, &r.FileHash, &r.Language,
-		&r.StartLine, &r.EndLine, &r.Symbol, &r.SymbolKind, &r.Text, &hasVec,
+		&r.StartLine, &r.EndLine, &r.Symbol, &r.SymbolKind, &r.Text,
 	)
-	r.HasVector = hasVec != 0
 	return r, err
-}
-
-// HasSymbolColumn reports whether the chunks table has the Go-only symbol
-// column. Used by doctor to detect a Python-era database. Always true for
-// databases created by this build; the check exists for migration messaging.
-func (d *DB) HasSymbolColumn() bool {
-	rows, err := d.sql.Query("PRAGMA table_info(chunks)")
-	if err != nil {
-		return false
-	}
-	defer rows.Close()
-	for rows.Next() {
-		var cid int
-		var name, ctype string
-		var notnull, pk int
-		var dflt sql.NullString
-		if err := rows.Scan(&cid, &name, &ctype, &notnull, &dflt, &pk); err != nil {
-			return false
-		}
-		if name == "symbol" {
-			return true
-		}
-	}
-	return false
 }

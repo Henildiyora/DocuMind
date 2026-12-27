@@ -1,6 +1,5 @@
-// Package cli wires the cobra command tree for the documind binary. Each
-// subcommand lives in its own file. The root command owns global flags (--debug,
-// --version).
+// Package cli wires the Cobra command tree for the documind binary. Each
+// subcommand lives in its own file (index, search, reset).
 package cli
 
 import (
@@ -12,34 +11,24 @@ import (
 )
 
 // Version is the documind CLI version. It defaults to "dev" for local/source
-// builds and is overridden at release time via -ldflags "-X ...cli.Version=vX.Y.Z".
+// builds and is overridden at build time via -ldflags "-X ...cli.Version=vX.Y.Z".
 var Version = "dev"
 
-// debug is set by the persistent --debug flag; commands print full error chains
-// when true, otherwise short user-facing messages.
-var debug bool
-
-// NewRootCmd builds the root command with all subcommands attached.
+// NewRootCmd builds the root command with index, search, and reset attached.
 func NewRootCmd() *cobra.Command {
 	root := &cobra.Command{
 		Use:           "documind",
-		Short:         "Fast, local hybrid search and Q&A for your codebase.",
-		Long:          "DocuMind: pure-local hybrid search (keyword + vectors) with optional local LLM answers via Ollama.",
+		Short:         "Fast, local keyword search for your codebase.",
+		Long:          "DocuMind: local AST-aware code indexing and keyword search with no API key required.",
 		SilenceUsage:  true,
 		SilenceErrors: true,
 		Version:       Version,
 	}
-	root.PersistentFlags().BoolVarP(&debug, "debug", "v", false, "Show full error details.")
 
 	root.AddCommand(
 		newIndexCmd(),
 		newResetCmd(),
 		newSearchCmd(),
-		newAskCmd(),
-		newChatCmd(),
-		newSetupCmd(),
-		newModelsCmd(),
-		newDoctorCmd(),
 	)
 	return root
 }

@@ -1,3 +1,5 @@
+// File index.go implements the `documind index` command for incremental
+// AST-aware chunking and local keyword indexing.
 package cli
 
 import (
@@ -12,6 +14,7 @@ import (
 	"github.com/spf13/cobra"
 )
 
+// newIndexCmd builds the `index` Cobra subcommand.
 func newIndexCmd() *cobra.Command {
 	var rebuild bool
 	var forceRehash bool
@@ -19,10 +22,8 @@ func newIndexCmd() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "index [path]",
 		Short: "Index a project (incremental by default).",
-		Long: "Walk a project, chunk supported files, and build the keyword index. " +
-			"Dense vectors are added when Ollama is reachable; otherwise indexing " +
-			"completes keyword-only and backfills vectors on a later run.",
-		Args: cobra.MaximumNArgs(1),
+		Long:  "Walk a project, chunk supported files, and build the local keyword index.",
+		Args:  cobra.MaximumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			path := ""
 			if len(args) == 1 {
@@ -54,50 +55,18 @@ func newIndexCmd() *cobra.Command {
 			}
 
 			printStats(stats)
-			idle := stats.NewFiles == 0 && stats.ChangedFiles == 0 && stats.RemovedFiles == 0 && stats.EmbeddedChunks == 0
+			idle := stats.NewFiles == 0 && stats.ChangedFiles == 0 && stats.RemovedFiles == 0
 			if idle && stats.TotalChunks > 0 {
 				cliui.Success("Index already up to date (%d chunks) at %s", stats.TotalChunks, cfg.IndexDirFor(root))
 			} else {
 				cliui.Success("Index ready at %s", cfg.IndexDirFor(root))
 			}
-			if stats.VectorsSkipped {
-				reason := stats.SkipReason
-				if reason == "" {
-					reason = "Ollama not available"
-				}
-				cliui.Warn("vector embeddings skipped: %s (keyword search still works; re-run `documind index` to backfill vectors)", reason)
-			}
-
-			// One-time inline offer: if the user has never run setup, invite them
-			// to pick a model so `ask`/`chat` work. Only on an interactive TTY.
-			maybeOfferSetup(root, cfg)
 			return nil
 		},
 	}
 	cmd.Flags().BoolVar(&rebuild, "rebuild", false, "Delete and rebuild the index from scratch.")
 	cmd.Flags().BoolVar(&forceRehash, "force-rehash", false, "Re-read and re-hash every file (ignore mtime/size fast path).")
 	return cmd
-}
-
-// maybeOfferSetup shows a one-time prompt after indexing to help the user pick a
-// local model. It is skipped when setup already ran, when the offer was already
-// shown, or on a non-interactive terminal. The offer flag is cleared afterward
-// so it never nags twice.
-func maybeOfferSetup(root string, cfg config.Config) {
-	if cfg.SetupDone || !cfg.OfferSetupAfterIndex || !cliui.IsTTY() {
-		return
-	}
-	// Clear the flag first so we never prompt again regardless of the answer.
-	_, _ = config.UpdateUser(map[string]any{"offer_setup_after_index": false})
-
-	cliui.Info("%s", cliui.Dim("Tip: `documind search` and `documind ask` work now. `ask`/`chat` synthesis needs a local model."))
-	if !cliui.Confirm("Run setup to pick a local model now?", false) {
-		cliui.Info("%s", cliui.Dim("You can run `documind setup` anytime."))
-		return
-	}
-	if err := runSetup(root, setupOptions{}); err != nil {
-		cliui.Errorln("setup failed: %v", err)
-	}
 }
 
 func printStats(s indexer.Stats) {
@@ -107,7 +76,6 @@ func printStats(s indexer.Stats) {
 		{"Changed", cliui.Yellow(fmt.Sprintf("%d", s.ChangedFiles))},
 		{"Unchanged", fmt.Sprintf("%d", s.UnchangedFiles)},
 		{"Removed", cliui.Red(fmt.Sprintf("%d", s.RemovedFiles))},
-		{"Embedded chunks", fmt.Sprintf("%d", s.EmbeddedChunks)},
 		{"Total chunks", fmt.Sprintf("%d", s.TotalChunks)},
 	}
 	for _, r := range rows {
@@ -125,9 +93,8 @@ func newProgressPrinter() *progressPrinter { return &progressPrinter{} }
 
 func (p *progressPrinter) update(phase string, done, total int) {
 	label := map[string]string{
-		"chunking":  "Chunking",
-		"embedding": "Embedding",
-		"keyword":   "Building keyword index",
+		"chunking": "Chunking",
+		"keyword":  "Building keyword index",
 	}[phase]
 	if label == "" {
 		label = phase
