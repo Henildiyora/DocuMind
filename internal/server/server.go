@@ -117,6 +117,36 @@ type overviewResponse struct {
 	Parts         []partItem              `json:"parts"`
 }
 
+// graphNode represents one node returned by GET /api/graph.
+// Overview nodes populate Path and Count (file count in the part); symbol
+// nodes populate Path, Line, Role ("center", "caller", "callee"), and TargetID.
+type graphNode struct {
+	ID       string `json:"id"`
+	Label    string `json:"label"`
+	Kind     string `json:"kind"`
+	Path     string `json:"path"`
+	Count    int    `json:"count,omitempty"`
+	Line     int    `json:"line,omitempty"`
+	Role     string `json:"role,omitempty"`
+	TargetID int64  `json:"target_id,omitempty"`
+}
+
+// graphEdge represents one directed edge returned by GET /api/graph.
+// Weight is set on overview edges to the number of distinct certain cross-part calls.
+type graphEdge struct {
+	ID         string `json:"id"`
+	Source     string `json:"source"`
+	Target     string `json:"target"`
+	Confidence string `json:"confidence"`
+	Weight     int    `json:"weight,omitempty"`
+}
+
+type graphResponse struct {
+	Scope string      `json:"scope"`
+	Nodes []graphNode `json:"nodes"`
+	Edges []graphEdge `json:"edges"`
+}
+
 // New loads indexed symbols, calls, imports, and structural facts from SQLite
 // and root once at startup, returning a ready-to-serve Server.
 func New(root string, db *store.DB, cfg config.Config, facts structural.Facts) (*Server, error) {
@@ -190,6 +220,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/symbol", s.handleSymbol)
 	mux.HandleFunc("GET /api/chunk", s.handleChunk)
 	mux.HandleFunc("GET /api/overview", s.handleOverview)
+	mux.HandleFunc("GET /api/graph", s.handleGraph)
 
 	// Serve embedded frontend assets; fall back to index.html for client URLs
 	// such as "/?symbol=228" or "/?part=internal/cli" so refreshes and Back work.
@@ -300,8 +331,28 @@ func (s *Server) handleSymbol(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	callers := []edgeItem{}
-	callees := []edgeItem{}
+	callers, callees := s.symbolRelations(sym)
+
+	writeJSON(w, http.StatusOK, symbolResponse{
+		ID:        sym.ID,
+		Name:      sym.Name,
+		Kind:      sym.Kind,
+		File:      sym.RelPath,
+		StartLine: sym.StartLine,
+		EndLine:   sym.EndLine,
+		Parent:    sym.Parent,
+		Comment:   comment,
+		Code:      code,
+		Callers:   callers,
+		Callees:   callees,
+	})
+}
+
+// symbolRelations collects deduplicated, sorted callers and callees for sym
+// using the preloaded navigation graph. Shared by /api/symbol and /api/graph.
+func (s *Server) symbolRelations(sym store.SymbolRow) (callers, callees []edgeItem) {
+	callers = []edgeItem{}
+	callees = []edgeItem{}
 	seenCaller := map[string]bool{}
 	seenCallee := map[string]bool{}
 
@@ -356,20 +407,187 @@ func (s *Server) handleSymbol(w http.ResponseWriter, r *http.Request) {
 		}
 		return callees[i].Line < callees[j].Line
 	})
+	return callers, callees
+}
 
-	writeJSON(w, http.StatusOK, symbolResponse{
-		ID:        sym.ID,
-		Name:      sym.Name,
-		Kind:      sym.Kind,
-		File:      sym.RelPath,
-		StartLine: sym.StartLine,
-		EndLine:   sym.EndLine,
-		Parent:    sym.Parent,
-		Comment:   comment,
-		Code:      code,
-		Callers:   callers,
-		Callees:   callees,
-	})
+// handleGraph serves GET /api/graph for both scopes:
+//   - ?scope=overview: project parts as nodes ({id,label,kind,path,count}) and
+//     weighted certain cross-part edges ({id,source,target,confidence,weight}).
+//   - ?scope=symbol&id=<id>: a 1-hop ego graph with callers on the left, the
+//     selected symbol in the center, and callees on the right, dropping self-loops.
+func (s *Server) handleGraph(w http.ResponseWriter, r *http.Request) {
+	scope := strings.TrimSpace(r.URL.Query().Get("scope"))
+	switch scope {
+	case "overview":
+		validParts := make(map[string]bool, len(s.overview.Parts))
+		nodes := make([]graphNode, 0, len(s.overview.Parts))
+		for _, p := range s.overview.Parts {
+			validParts[p.Path] = true
+			nodes = append(nodes, graphNode{
+				ID:    "part:" + p.Path,
+				Label: p.Path,
+				Kind:  "part",
+				Path:  p.Path,
+				Count: len(p.Files),
+			})
+		}
+
+		// Count distinct certain cross-part call sites for each (fromDir -> toDir)
+		// edge, excluding tests and self-loops.
+		weights := map[string]int{}
+		seenSites := map[string]bool{}
+		for _, call := range s.calls {
+			if search.IsTestPath(call.CallerFile) {
+				continue
+			}
+			fromDir := path.Dir(filepath.ToSlash(call.CallerFile))
+			if !validParts[fromDir] {
+				continue
+			}
+			for _, link := range navigation.LinkCall(call, s.symbolsByName, s.importsByFile) {
+				if link.Confidence != navigation.ConfidenceCertain || search.IsTestPath(link.Target.RelPath) {
+					continue
+				}
+				toDir := path.Dir(filepath.ToSlash(link.Target.RelPath))
+				if toDir == fromDir || !validParts[toDir] {
+					continue
+				}
+				siteKey := fromDir + "->" + toDir + "|" + call.CallerFile + "|" + strconv.Itoa(call.CallerLine) + "|" + strconv.FormatInt(link.Target.ID, 10)
+				if seenSites[siteKey] {
+					continue
+				}
+				seenSites[siteKey] = true
+				weights[fromDir+"->"+toDir]++
+			}
+		}
+
+		edges := make([]graphEdge, 0, len(weights))
+		keys := make([]string, 0, len(weights))
+		for k := range weights {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		for _, k := range keys {
+			fromDir, toDir, _ := strings.Cut(k, "->")
+			srcID := "part:" + fromDir
+			dstID := "part:" + toDir
+			edges = append(edges, graphEdge{
+				ID:         srcID + "->" + dstID,
+				Source:     srcID,
+				Target:     dstID,
+				Confidence: navigation.ConfidenceCertain,
+				Weight:     weights[k],
+			})
+		}
+		writeJSON(w, http.StatusOK, graphResponse{Scope: "overview", Nodes: nodes, Edges: edges})
+
+	case "symbol":
+		rawID := strings.TrimSpace(r.URL.Query().Get("id"))
+		id, err := strconv.ParseInt(rawID, 10, 64)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid symbol id"})
+			return
+		}
+		sym, ok := s.symbolsByID[id]
+		if !ok {
+			writeJSON(w, http.StatusNotFound, map[string]string{"error": "symbol not found"})
+			return
+		}
+
+		callers, callees := s.symbolRelations(sym)
+		centerID := "center:" + strconv.FormatInt(sym.ID, 10)
+		nodes := []graphNode{{
+			ID:       centerID,
+			Label:    sym.Name,
+			Kind:     sym.Kind,
+			Path:     sym.RelPath,
+			Line:     sym.StartLine,
+			Role:     "center",
+			TargetID: sym.ID,
+		}}
+		edges := []graphEdge{}
+
+		// Deduplicate caller and callee nodes separately so mutual recursion
+		// still reads left (callers) -> center -> right (callees); drop self-loops.
+		callerConf := map[string]string{}
+		callerOrder := []string{}
+		callerNode := map[string]graphNode{}
+		for _, c := range callers {
+			if c.ID == sym.ID {
+				continue
+			}
+			key := "caller:" + c.File + ":" + c.Symbol
+			if c.ID > 0 {
+				key = "caller:" + strconv.FormatInt(c.ID, 10)
+			}
+			if prev, exists := callerConf[key]; exists {
+				// Promote to "certain" if any call site from this caller is certain.
+				if prev != navigation.ConfidenceCertain && c.Confidence == navigation.ConfidenceCertain {
+					callerConf[key] = navigation.ConfidenceCertain
+				}
+				continue
+			}
+			callerConf[key] = c.Confidence
+			callerOrder = append(callerOrder, key)
+			kind := "function"
+			if c.ID > 0 {
+				if cs, found := s.symbolsByID[c.ID]; found {
+					kind = cs.Kind
+				}
+			} else if c.Symbol == "<module>" {
+				kind = "module"
+			}
+			callerNode[key] = graphNode{
+				ID: key, Label: c.Symbol, Kind: kind,
+				Path: c.File, Line: c.Line, Role: "caller", TargetID: c.ID,
+			}
+		}
+		for _, key := range callerOrder {
+			nodes = append(nodes, callerNode[key])
+			edges = append(edges, graphEdge{
+				ID: key + "->" + centerID, Source: key, Target: centerID,
+				Confidence: callerConf[key],
+			})
+		}
+
+		calleeConf := map[string]string{}
+		calleeOrder := []string{}
+		calleeNode := map[string]graphNode{}
+		for _, c := range callees {
+			if c.ID == sym.ID {
+				continue
+			}
+			key := "callee:" + strconv.FormatInt(c.ID, 10)
+			if prev, exists := calleeConf[key]; exists {
+				if prev != navigation.ConfidenceCertain && c.Confidence == navigation.ConfidenceCertain {
+					calleeConf[key] = navigation.ConfidenceCertain
+				}
+				continue
+			}
+			calleeConf[key] = c.Confidence
+			calleeOrder = append(calleeOrder, key)
+			kind := "function"
+			if cs, found := s.symbolsByID[c.ID]; found {
+				kind = cs.Kind
+			}
+			calleeNode[key] = graphNode{
+				ID: key, Label: c.Symbol, Kind: kind,
+				Path: c.File, Line: c.Line, Role: "callee", TargetID: c.ID,
+			}
+		}
+		for _, key := range calleeOrder {
+			nodes = append(nodes, calleeNode[key])
+			edges = append(edges, graphEdge{
+				ID: centerID + "->" + key, Source: centerID, Target: key,
+				Confidence: calleeConf[key],
+			})
+		}
+
+		writeJSON(w, http.StatusOK, graphResponse{Scope: "symbol", Nodes: nodes, Edges: edges})
+
+	default:
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "scope must be 'overview' or 'symbol'"})
+	}
 }
 
 // handleOverview returns the newcomer home-screen overview computed at startup.

@@ -8,6 +8,9 @@
     "build": "tsc --noEmit && vite build"
   },
   "dependencies": {
+    "@types/dagre": "^0.7.54",
+    "@xyflow/react": "^13.1.0",
+    "dagre": "^0.8.5",
     "react": "^19.3.1",
     "react-dom": "^19.3.1",
     "shiki": "^3.2.2"

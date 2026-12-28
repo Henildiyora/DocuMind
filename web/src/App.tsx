@@ -8,6 +8,7 @@
 // returns cleanly to the previously opened item with no router library.
 
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { GraphView } from './GraphView';
 import { highlightCode } from './highlight';
 
 interface RunCommand {
@@ -149,6 +150,8 @@ export function App() {
   const [loadingDetail, setLoadingDetail] = useState(false);
   const [error, setError] = useState('');
   const [theme, setTheme] = useState<ThemeMode>('system');
+  const [overviewTab, setOverviewTab] = useState<'overview' | 'map'>('overview');
+  const [symbolTab, setSymbolTab] = useState<'code' | 'graph'>('code');
   const searchInputRef = useRef<HTMLInputElement>(null);
 
   // Apply explicit light/dark override on <html>; "system" delegates to CSS media query.
@@ -430,10 +433,40 @@ export function App() {
           {!selection && overview && !error && (
             <div className="home">
               <div className="detail-header">
-                <h1 className="home-title">{overview.project}</h1>
+                <div className="view-header-row">
+                  <h1 className="home-title">{overview.project}</h1>
+                  <div className="tab-bar" role="tablist" aria-label="Overview view">
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={overviewTab === 'overview'}
+                      className={`tab-btn ${overviewTab === 'overview' ? 'active' : ''}`}
+                      onClick={() => setOverviewTab('overview')}
+                    >
+                      Overview
+                    </button>
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={overviewTab === 'map'}
+                      className={`tab-btn ${overviewTab === 'map' ? 'active' : ''}`}
+                      onClick={() => setOverviewTab('map')}
+                    >
+                      Architecture Map
+                    </button>
+                  </div>
+                </div>
               </div>
 
-              <section className="home-section">
+              {overviewTab === 'map' ? (
+                <GraphView
+                  scope="overview"
+                  onOpenPart={(p) => openItem({ type: 'part', path: p })}
+                  onOpenSymbol={(id) => openItem({ type: 'symbol', id })}
+                />
+              ) : (
+                <>
+                  <section className="home-section">
                 <h2 className="section-heading">
                   <span>What is this</span>
                   {overview.readme_path && (
@@ -562,6 +595,8 @@ export function App() {
                   ))}
                 </div>
               </section>
+                </>
+              )}
             </div>
           )}
 
@@ -651,42 +686,75 @@ export function App() {
           {!loadingDetail && selection?.type === 'symbol' && symbolData && (
             <div className="detail-body">
               <div className="detail-header">
-                <div className="detail-title-row">
-                  <span className="kind-badge">{symbolData.kind}</span>
-                  <h1 className="detail-title">
-                    {symbolData.name}
-                    {symbolData.parent && (
-                      <span className="detail-parent"> ({symbolData.parent})</span>
-                    )}
-                  </h1>
+                <div className="view-header-row">
+                  <div className="detail-title-row">
+                    <span className="kind-badge">{symbolData.kind}</span>
+                    <h1 className="detail-title">
+                      {symbolData.name}
+                      {symbolData.parent && (
+                        <span className="detail-parent"> ({symbolData.parent})</span>
+                      )}
+                    </h1>
+                  </div>
+                  <div className="tab-bar" role="tablist" aria-label="Symbol view">
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={symbolTab === 'code'}
+                      className={`tab-btn ${symbolTab === 'code' ? 'active' : ''}`}
+                      onClick={() => setSymbolTab('code')}
+                    >
+                      Code &amp; Lists
+                    </button>
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={symbolTab === 'graph'}
+                      className={`tab-btn ${symbolTab === 'graph' ? 'active' : ''}`}
+                      onClick={() => setSymbolTab('graph')}
+                    >
+                      Call Graph
+                    </button>
+                  </div>
                 </div>
                 <div className="detail-path mono">
                   {symbolData.file}:{symbolData.start_line}-{symbolData.end_line}
                 </div>
               </div>
 
-              {symbolData.comment && (
-                <pre className="doc-comment">{symbolData.comment}</pre>
+              {symbolTab === 'graph' ? (
+                <GraphView
+                  scope="symbol"
+                  symbolId={String(symbolData.id)}
+                  onOpenPart={(p) => openItem({ type: 'part', path: p })}
+                  onOpenSymbol={(id) => openItem({ type: 'symbol', id })}
+                />
+              ) : (
+                <>
+                  {symbolData.comment && (
+                    <pre className="doc-comment">{symbolData.comment}</pre>
+                  )}
+
+                  <div
+                    className="code-block"
+                    style={{ counterReset: `line ${symbolData.start_line - 1}` }}
+                    dangerouslySetInnerHTML={{ __html: codeHTML }}
+                  />
+
+                  <div className="relations">
+                    <RelationList
+                      title="Called by"
+                      items={symbolData.callers}
+                      onOpen={(id) => openItem({ type: 'symbol', id: String(id) })}
+                    />
+                    <RelationList
+                      title="Calls"
+                      items={symbolData.callees}
+                      onOpen={(id) => openItem({ type: 'symbol', id: String(id) })}
+                    />
+                  </div>
+                </>
               )}
-
-              <div
-                className="code-block"
-                style={{ counterReset: `line ${symbolData.start_line - 1}` }}
-                dangerouslySetInnerHTML={{ __html: codeHTML }}
-              />
-
-              <div className="relations">
-                <RelationList
-                  title="Called by"
-                  items={symbolData.callers}
-                  onOpen={(id) => openItem({ type: 'symbol', id: String(id) })}
-                />
-                <RelationList
-                  title="Calls"
-                  items={symbolData.callees}
-                  onOpen={(id) => openItem({ type: 'symbol', id: String(id) })}
-                />
-              </div>
             </div>
           )}
 
