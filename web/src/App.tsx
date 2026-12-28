@@ -1,15 +1,17 @@
 // File App.tsx renders DocuMind's single-screen code explorer:
-// - Top bar with project name, large search box (press `/` to focus), and theme toggle.
-// - Left pane showing search results while typing, or "The parts" navigation when empty.
-// - Right pane showing the newcomer home screen ("What is this", "How to run",
-//   "Where it starts", "The parts"), a selected part's files and main functions,
-//   or syntax-highlighted code with clickable "Called by" and "Calls" lists.
-// Navigation uses window.history.pushState/popstate so the browser Back button
-// returns cleanly to the previously opened item with no router library.
+// - Compact top bar with sidebar toggle, project badge, wide search box (`/`),
+//   and Auto / Light / Dark theme toggle.
+// - Collapsible left sidebar with search results while typing, or a filterable
+//   "The parts" navigator when empty.
+// - Right workspace hosting the newcomer Home Overview (with Quick Start Tour
+//   and Overview | Architecture Map tabs), the single-column PartView, the
+//   Symbol view (breadcrumb, editor-header code block with copy button, compact
+//   Called by / Calls cards, and Code & Lists | Call Graph tabs), or text chunks.
 
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { GraphView } from './GraphView';
-import { highlightCode } from './highlight';
+import { highlightCode, langFromFile } from './highlight';
+import { PartView, type PartItem, type PartSymbol } from './PartView';
 
 interface RunCommand {
   command: string;
@@ -25,22 +27,6 @@ interface EntryPoint {
   detail?: string;
 }
 
-interface PartSymbol {
-  id: number;
-  name: string;
-  kind: string;
-  file: string;
-  line: number;
-}
-
-interface PartItem {
-  path: string;
-  description: string;
-  uses: string[];
-  files: string[];
-  functions: PartSymbol[];
-}
-
 interface OverviewData {
   project: string;
   readme_path: string;
@@ -48,6 +34,7 @@ interface OverviewData {
   run_commands: RunCommand[];
   entry_points: EntryPoint[];
   public_symbols: PartSymbol[];
+  top_symbols: PartSymbol[];
   parts: PartItem[];
 }
 
@@ -131,22 +118,31 @@ function buildURL(selection: Selection, query: string): string {
   return qs ? `/?${qs}` : '/';
 }
 
-// basename extracts the final path segment for compact list labels.
+// basename extracts the final path segment for compact labels.
 function basename(path: string): string {
   const parts = path.split('/');
   return parts[parts.length - 1] || path;
+}
+
+// dirname extracts the parent folder path for symbol breadcrumbs.
+function dirname(path: string): string {
+  const idx = path.lastIndexOf('/');
+  return idx > 0 ? path.slice(0, idx) : '.';
 }
 
 export function App() {
   const initial = parseURLState();
   const [overview, setOverview] = useState<OverviewData | null>(null);
   const [query, setQuery] = useState(initial.query);
+  const [partFilter, setPartFilter] = useState('');
+  const [sidebarOpen, setSidebarOpen] = useState(true);
   const [results, setResults] = useState<SearchItem[]>([]);
   const [searching, setSearching] = useState(false);
   const [selection, setSelection] = useState<Selection>(initial.selection);
   const [symbolData, setSymbolData] = useState<SymbolData | null>(null);
   const [chunkData, setChunkData] = useState<ChunkData | null>(null);
   const [codeHTML, setCodeHTML] = useState('');
+  const [copied, setCopied] = useState(false);
   const [loadingDetail, setLoadingDetail] = useState(false);
   const [error, setError] = useState('');
   const [theme, setTheme] = useState<ThemeMode>('system');
@@ -233,6 +229,7 @@ export function App() {
 
   // Fetch and syntax-highlight the selected symbol or text chunk.
   useEffect(() => {
+    setCopied(false);
     if (!selection || selection.type === 'part') {
       setSymbolData(null);
       setChunkData(null);
@@ -298,6 +295,14 @@ export function App() {
     [query],
   );
 
+  // copyText copies code to the clipboard and shows brief "Copied!" feedback.
+  const copyText = (text: string) => {
+    void navigator.clipboard?.writeText(text).then(() => {
+      setCopied(true);
+      window.setTimeout(() => setCopied(false), 1800);
+    });
+  };
+
   // cycleTheme rotates System -> Light -> Dark -> System.
   const cycleTheme = () => {
     setTheme((prev) => (prev === 'system' ? 'light' : prev === 'light' ? 'dark' : 'system'));
@@ -308,9 +313,46 @@ export function App() {
       ? overview.parts.find((p) => p.path === selection.path) ?? null
       : null;
 
+  const filteredParts = useMemo(() => {
+    if (!overview) return [];
+    const f = partFilter.trim().toLowerCase();
+    if (!f) return overview.parts;
+    return overview.parts.filter((p) => p.path.toLowerCase().includes(f));
+  }, [overview, partFilter]);
+
+  // Compute the top core parts by total outgoing + incoming certain links for
+  // Step 2 of the Quick Start Tour.
+  const coreParts = useMemo(() => {
+    if (!overview) return [];
+    const degree = new Map<string, number>();
+    for (const p of overview.parts) {
+      degree.set(p.path, (degree.get(p.path) ?? 0) + p.uses.length);
+      for (const target of p.uses) {
+        degree.set(target, (degree.get(target) ?? 0) + 1);
+      }
+    }
+    return [...overview.parts]
+      .map((p) => ({ part: p, links: degree.get(p.path) ?? 0 }))
+      .filter((x) => x.links > 0)
+      .sort((a, b) => b.links - a.links || a.part.path.localeCompare(b.part.path))
+      .slice(0, 4);
+  }, [overview]);
+
+  const symbolPartDir = symbolData ? dirname(symbolData.file) : '';
+
   return (
     <div className="app">
       <header className="topbar">
+        <button
+          type="button"
+          className="icon-btn"
+          onClick={() => setSidebarOpen((o) => !o)}
+          aria-label={sidebarOpen ? 'Hide sidebar' : 'Show sidebar'}
+          title={sidebarOpen ? 'Hide sidebar' : 'Show sidebar'}
+        >
+          {sidebarOpen ? '◧' : '☰'}
+        </button>
+
         <button
           className="brand"
           type="button"
@@ -329,7 +371,12 @@ export function App() {
             className="search-input"
             type="search"
             value={query}
-            onChange={(e) => setQuery(e.target.value)}
+            onChange={(e) => {
+              setQuery(e.target.value);
+              if (e.target.value.trim() && !sidebarOpen) {
+                setSidebarOpen(true);
+              }
+            }}
             placeholder="Search functions, classes, or code…"
             aria-label="Search codebase"
           />
@@ -342,90 +389,107 @@ export function App() {
       </header>
 
       <main className="layout">
-        <aside className="sidebar">
-          {query.trim() ? (
-            <section>
-              <div className="section-heading">
-                <span>Results</span>
-                <span className="muted">{searching ? '…' : results.length}</span>
-              </div>
-              {!searching && results.length === 0 && (
-                <p className="empty-note">No matches for “{query.trim()}”.</p>
-              )}
-              <ul className="result-list">
-                {results.map((item) => {
-                  const active =
-                    selection?.type === item.type && selection?.id === item.id;
-                  return (
-                    <li key={`${item.type}-${item.id}-${item.start_line}`}>
-                      <button
-                        type="button"
-                        className={`result-item ${active ? 'active' : ''}`}
-                        onClick={() => openItem({ type: item.type, id: item.id })}
-                      >
-                        <div className="result-top">
-                          <span className="result-name">
-                            {item.symbol || basename(item.file)}
-                          </span>
-                          <span className={`type-badge type-${item.type}`}>
-                            {item.kind || item.type}
-                          </span>
-                        </div>
-                        <div className="result-path">
-                          {item.file}:{item.start_line}-{item.end_line}
-                        </div>
-                        {item.preview && (
-                          <div className="result-preview">
-                            {item.preview.split('\n').slice(0, 2).join(' ')}
-                          </div>
-                        )}
-                      </button>
-                    </li>
-                  );
-                })}
-              </ul>
-            </section>
-          ) : overview ? (
-            <div className="sidebar-nav">
-              <button
-                type="button"
-                className={`result-item ${selection === null ? 'active' : ''}`}
-                onClick={() => openItem(null)}
-              >
-                <div className="result-top">
-                  <span className="result-name">Overview</span>
+        {sidebarOpen && (
+          <aside className="sidebar">
+            {query.trim() ? (
+              <section>
+                <div className="section-heading">
+                  <span>Results</span>
+                  <span className="muted">{searching ? '…' : results.length}</span>
                 </div>
-              </button>
+                {!searching && results.length === 0 && (
+                  <p className="empty-note">No matches for “{query.trim()}”.</p>
+                )}
+                <ul className="result-list">
+                  {results.map((item) => {
+                    const active =
+                      selection?.type === item.type && selection?.id === item.id;
+                    return (
+                      <li key={`${item.type}-${item.id}-${item.start_line}`}>
+                        <button
+                          type="button"
+                          className={`result-item ${active ? 'active' : ''}`}
+                          onClick={() => openItem({ type: item.type, id: item.id })}
+                        >
+                          <div className="result-top">
+                            <span className="result-name">
+                              {item.symbol || basename(item.file)}
+                            </span>
+                            <span className={`type-badge type-${item.type}`}>
+                              {item.kind || item.type}
+                            </span>
+                          </div>
+                          <div className="result-path">
+                            {item.file}:{item.start_line}-{item.end_line}
+                          </div>
+                          {item.preview && (
+                            <div className="result-preview">
+                              {item.preview.split('\n').slice(0, 2).join(' ')}
+                            </div>
+                          )}
+                        </button>
+                      </li>
+                    );
+                  })}
+                </ul>
+              </section>
+            ) : overview ? (
+              <div className="sidebar-nav">
+                <button
+                  type="button"
+                  className={`nav-item ${selection === null ? 'active' : ''}`}
+                  onClick={() => openItem(null)}
+                >
+                  <span className="nav-label">Overview</span>
+                </button>
 
-              <div className="section-heading" style={{ marginTop: 16 }}>
-                <span>The parts</span>
-                <span className="muted">{overview.parts.length}</span>
+                <div className="section-heading sidebar-parts-heading">
+                  <span>The parts</span>
+                  <span className="muted">
+                    {partFilter.trim()
+                      ? `${filteredParts.length}/${overview.parts.length}`
+                      : overview.parts.length}
+                  </span>
+                </div>
+
+                <input
+                  type="search"
+                  className="part-filter-input"
+                  value={partFilter}
+                  onChange={(e) => setPartFilter(e.target.value)}
+                  placeholder="Filter parts…"
+                  aria-label="Filter parts"
+                />
+
+                {filteredParts.length === 0 ? (
+                  <p className="empty-note">No parts match “{partFilter.trim()}”.</p>
+                ) : (
+                  <ul className="nav-list">
+                    {filteredParts.map((part) => {
+                      const active =
+                        selection?.type === 'part' && selection.path === part.path;
+                      return (
+                        <li key={part.path}>
+                          <button
+                            type="button"
+                            className={`nav-item ${active ? 'active' : ''}`}
+                            onClick={() => openItem({ type: 'part', path: part.path })}
+                            title={part.path}
+                          >
+                            <span className="nav-label mono">{part.path}</span>
+                            <span className="count-pill">{part.files.length}</span>
+                          </button>
+                        </li>
+                      );
+                    })}
+                  </ul>
+                )}
               </div>
-              <ul className="result-list">
-                {overview.parts.map((part) => {
-                  const active =
-                    selection?.type === 'part' && selection.path === part.path;
-                  return (
-                    <li key={part.path}>
-                      <button
-                        type="button"
-                        className={`result-item ${active ? 'active' : ''}`}
-                        onClick={() => openItem({ type: 'part', path: part.path })}
-                      >
-                        <div className="result-top">
-                          <span className="result-name mono">{part.path}</span>
-                          <span className="count-pill">{part.files.length}</span>
-                        </div>
-                      </button>
-                    </li>
-                  );
-                })}
-              </ul>
-            </div>
-          ) : (
-            <p className="empty-note">Loading overview…</p>
-          )}
-        </aside>
+            ) : (
+              <p className="empty-note">Loading overview…</p>
+            )}
+          </aside>
+        )}
 
         <section className="detail">
           {error && <div className="error-banner">{error}</div>}
@@ -467,224 +531,266 @@ export function App() {
               ) : (
                 <>
                   <section className="home-section">
-                <h2 className="section-heading">
-                  <span>What is this</span>
-                  {overview.readme_path && (
-                    <span className="muted mono">{overview.readme_path}</span>
-                  )}
-                </h2>
-                <p className="home-desc">
-                  {overview.description || 'No README found.'}
-                </p>
-              </section>
-
-              <section className="home-section">
-                <h2 className="section-heading">How to run</h2>
-                {overview.run_commands.length === 0 ? (
-                  <p className="empty-note">No run commands found.</p>
-                ) : (
-                  <ul className="cmd-list">
-                    {overview.run_commands.map((rc) => (
-                      <li className="cmd-item" key={`${rc.source}-${rc.command}`}>
-                        <code className="cmd-text mono">{rc.command}</code>
-                        <span className="source-pill mono">{rc.source}</span>
-                      </li>
-                    ))}
-                  </ul>
-                )}
-              </section>
-
-              <section className="home-section">
-                <h2 className="section-heading">Where it starts</h2>
-                {overview.entry_points.length > 0 ? (
-                  <ul className="entry-list">
-                    {overview.entry_points.map((ep, idx) => {
-                      const clickable = Boolean(ep.id && ep.id > 0);
-                      return (
-                        <li key={`${ep.file}-${ep.label}-${idx}`}>
-                          <button
-                            type="button"
-                            className={`edge-item card-row ${clickable ? 'clickable' : ''}`}
-                            disabled={!clickable}
-                            onClick={() =>
-                              clickable && openItem({ type: 'symbol', id: String(ep.id) })
-                            }
-                          >
-                            <div className="edge-main">
-                              <span className="edge-symbol">
-                                {ep.label}
-                                {ep.detail && (
-                                  <span className="muted mono"> → {ep.detail}</span>
-                                )}
-                              </span>
-                              <span className="edge-loc mono">
-                                {ep.file}
-                                {ep.line ? `:${ep.line}` : ''}
-                              </span>
-                            </div>
-                            <span className="kind-badge">{ep.kind}</span>
-                          </button>
-                        </li>
-                      );
-                    })}
-                  </ul>
-                ) : overview.public_symbols.length > 0 ? (
-                  <>
-                    <p className="empty-note">
-                      No executable entry points found. Public functions and classes:
-                    </p>
-                    <ul className="entry-list">
-                      {overview.public_symbols.map((sym) => (
-                        <li key={sym.id}>
-                          <button
-                            type="button"
-                            className="edge-item card-row clickable"
-                            onClick={() =>
-                              openItem({ type: 'symbol', id: String(sym.id) })
-                            }
-                          >
-                            <div className="edge-main">
-                              <span className="edge-symbol">{sym.name}</span>
-                              <span className="edge-loc mono">
-                                {sym.file}:{sym.line}
-                              </span>
-                            </div>
-                            <span className="kind-badge">{sym.kind}</span>
-                          </button>
-                        </li>
-                      ))}
-                    </ul>
-                  </>
-                ) : (
-                  <p className="empty-note">No entry points found.</p>
-                )}
-              </section>
-
-              <section className="home-section">
-                <h2 className="section-heading">The parts</h2>
-                <div className="parts-grid">
-                  {overview.parts.map((part) => (
-                    <button
-                      key={part.path}
-                      type="button"
-                      className="part-card"
-                      onClick={() => openItem({ type: 'part', path: part.path })}
-                    >
-                      <div className="part-head">
-                        <span className="part-path mono">{part.path}</span>
-                        <span className="count-pill">{part.files.length} files</span>
-                      </div>
-                      <p
-                        className={`part-desc ${
-                          part.description === 'no description' ? 'muted' : ''
-                        }`}
-                      >
-                        {part.description}
-                      </p>
-                      {part.uses.length > 0 && (
-                        <div className="part-uses">
-                          <span className="uses-label">Uses:</span>
-                          {part.uses.map((u) => (
-                            <span className="chip mono" key={u}>
-                              {u}
-                            </span>
-                          ))}
-                        </div>
+                    <h2 className="section-heading">
+                      <span>What is this</span>
+                      {overview.readme_path && (
+                        <span className="muted mono">{overview.readme_path}</span>
                       )}
-                    </button>
-                  ))}
-                </div>
-              </section>
+                    </h2>
+                    <p className="home-desc">
+                      {overview.description || 'No README found.'}
+                    </p>
+                  </section>
+
+                  <section className="tour-card">
+                    <div className="section-heading">
+                      <span>Quick Start Tour</span>
+                      <span className="muted">Suggested reading order</span>
+                    </div>
+                    <div className="tour-grid">
+                      <div className="tour-step">
+                        <div className="tour-step-head">
+                          <span className="tour-num">1</span>
+                          <span className="tour-step-title">Entry Points</span>
+                        </div>
+                        {overview.entry_points.length > 0 ? (
+                          <div className="tour-chips">
+                            {overview.entry_points.map((ep, idx) => {
+                              const clickable = Boolean(ep.id && ep.id > 0);
+                              return (
+                                <button
+                                  key={`${ep.file}-${ep.label}-${idx}`}
+                                  type="button"
+                                  className={`chip mono ${clickable ? 'chip-btn' : ''}`}
+                                  disabled={!clickable}
+                                  onClick={() =>
+                                    clickable &&
+                                    openItem({ type: 'symbol', id: String(ep.id) })
+                                  }
+                                  title={ep.file}
+                                >
+                                  {ep.label}
+                                </button>
+                              );
+                            })}
+                          </div>
+                        ) : (
+                          <p className="empty-note">None detected.</p>
+                        )}
+                      </div>
+
+                      <div className="tour-step">
+                        <div className="tour-step-head">
+                          <span className="tour-num">2</span>
+                          <span className="tour-step-title">Core Parts</span>
+                        </div>
+                        {coreParts.length > 0 ? (
+                          <div className="tour-chips">
+                            {coreParts.map(({ part, links }) => (
+                              <button
+                                key={part.path}
+                                type="button"
+                                className="chip chip-btn mono"
+                                onClick={() =>
+                                  openItem({ type: 'part', path: part.path })
+                                }
+                                title={`${links} certain cross-part links`}
+                              >
+                                {part.path} <span className="muted">{links}</span>
+                              </button>
+                            ))}
+                          </div>
+                        ) : (
+                          <p className="empty-note">No cross-part links yet.</p>
+                        )}
+                      </div>
+
+                      <div className="tour-step">
+                        <div className="tour-step-head">
+                          <span className="tour-num">3</span>
+                          <span className="tour-step-title">Most-Called Symbols</span>
+                        </div>
+                        {(overview.top_symbols ?? []).length > 0 ? (
+                          <div className="tour-chips">
+                            {(overview.top_symbols ?? []).slice(0, 6).map((sym) => (
+                              <button
+                                key={sym.id}
+                                type="button"
+                                className="chip chip-btn mono"
+                                onClick={() =>
+                                  openItem({ type: 'symbol', id: String(sym.id) })
+                                }
+                                title={`${sym.file}:${sym.line} (${sym.callers ?? 0} certain callers)`}
+                              >
+                                {sym.name}{' '}
+                                <span className="muted">{sym.callers}</span>
+                              </button>
+                            ))}
+                          </div>
+                        ) : (
+                          <p className="empty-note">No certain callers yet.</p>
+                        )}
+                      </div>
+                    </div>
+                  </section>
+
+                  <section className="home-section">
+                    <h2 className="section-heading">How to run</h2>
+                    {overview.run_commands.length === 0 ? (
+                      <p className="empty-note">No run commands found.</p>
+                    ) : (
+                      <ul className="cmd-list">
+                        {overview.run_commands.map((rc) => (
+                          <li className="cmd-item" key={`${rc.source}-${rc.command}`}>
+                            <code className="cmd-text mono">{rc.command}</code>
+                            <span className="source-pill mono">{rc.source}</span>
+                          </li>
+                        ))}
+                      </ul>
+                    )}
+                  </section>
+
+                  <section className="home-section">
+                    <h2 className="section-heading">Where it starts</h2>
+                    {overview.entry_points.length > 0 ? (
+                      <ul className="entry-list">
+                        {overview.entry_points.map((ep, idx) => {
+                          const clickable = Boolean(ep.id && ep.id > 0);
+                          return (
+                            <li key={`${ep.file}-${ep.label}-${idx}`}>
+                              <button
+                                type="button"
+                                className={`edge-item card-row ${clickable ? 'clickable' : ''}`}
+                                disabled={!clickable}
+                                onClick={() =>
+                                  clickable && openItem({ type: 'symbol', id: String(ep.id) })
+                                }
+                              >
+                                <div className="edge-main">
+                                  <span className="edge-symbol">
+                                    {ep.label}
+                                    {ep.detail && (
+                                      <span className="muted mono"> → {ep.detail}</span>
+                                    )}
+                                  </span>
+                                  <span className="edge-loc mono">
+                                    {ep.file}
+                                    {ep.line ? `:${ep.line}` : ''}
+                                  </span>
+                                </div>
+                                <span className="kind-badge">{ep.kind}</span>
+                              </button>
+                            </li>
+                          );
+                        })}
+                      </ul>
+                    ) : overview.public_symbols.length > 0 ? (
+                      <>
+                        <p className="empty-note">
+                          No executable entry points found. Public functions and classes:
+                        </p>
+                        <ul className="entry-list">
+                          {overview.public_symbols.map((sym) => (
+                            <li key={sym.id}>
+                              <button
+                                type="button"
+                                className="edge-item card-row clickable"
+                                onClick={() =>
+                                  openItem({ type: 'symbol', id: String(sym.id) })
+                                }
+                              >
+                                <div className="edge-main">
+                                  <span className="edge-symbol">{sym.name}</span>
+                                  <span className="edge-loc mono">
+                                    {sym.file}:{sym.line}
+                                  </span>
+                                </div>
+                                <span className="kind-badge">{sym.kind}</span>
+                              </button>
+                            </li>
+                          ))}
+                        </ul>
+                      </>
+                    ) : (
+                      <p className="empty-note">No entry points found.</p>
+                    )}
+                  </section>
+
+                  <section className="home-section">
+                    <h2 className="section-heading">The parts</h2>
+                    <div className="parts-grid">
+                      {overview.parts.map((part) => (
+                        <button
+                          key={part.path}
+                          type="button"
+                          className="part-card"
+                          onClick={() => openItem({ type: 'part', path: part.path })}
+                        >
+                          <div className="part-head">
+                            <span className="part-path mono">{part.path}</span>
+                            <span className="count-pill">
+                              {part.files.length}{' '}
+                              {part.files.length === 1 ? 'file' : 'files'}
+                            </span>
+                          </div>
+                          <p
+                            className={`part-desc ${
+                              part.description === 'no description' ? 'muted' : ''
+                            }`}
+                          >
+                            {part.description}
+                          </p>
+                          {part.uses.length > 0 && (
+                            <div className="part-uses">
+                              <span className="uses-label">Uses:</span>
+                              {part.uses.map((u) => (
+                                <span className="chip mono" key={u}>
+                                  {u}
+                                </span>
+                              ))}
+                            </div>
+                          )}
+                        </button>
+                      ))}
+                    </div>
+                  </section>
                 </>
               )}
             </div>
           )}
 
           {selection?.type === 'part' && selectedPart && (
-            <div className="detail-body">
-              <div className="detail-header">
-                <div className="detail-title-row">
-                  <span className="kind-badge">part</span>
-                  <h1 className="detail-title mono">{selectedPart.path}</h1>
-                </div>
-                <p
-                  className={`home-desc ${
-                    selectedPart.description === 'no description' ? 'muted' : ''
-                  }`}
-                >
-                  {selectedPart.description}
-                </p>
-                {selectedPart.uses.length > 0 && (
-                  <div className="part-uses">
-                    <span className="uses-label">Uses:</span>
-                    {selectedPart.uses.map((u) => (
-                      <button
-                        type="button"
-                        className="chip chip-btn mono"
-                        key={u}
-                        onClick={() => openItem({ type: 'part', path: u })}
-                      >
-                        {u}
-                      </button>
-                    ))}
-                  </div>
-                )}
-              </div>
-
-              <div className="relations">
-                <div className="relation-card">
-                  <div className="section-heading">
-                    <span>Files</span>
-                    <span className="muted">{selectedPart.files.length}</span>
-                  </div>
-                  <ul className="file-list">
-                    {selectedPart.files.map((f) => (
-                      <li className="file-item mono" key={f}>
-                        {f}
-                      </li>
-                    ))}
-                  </ul>
-                </div>
-
-                <div className="relation-card">
-                  <div className="section-heading">
-                    <span>Main functions</span>
-                    <span className="muted">{selectedPart.functions.length}</span>
-                  </div>
-                  {selectedPart.functions.length === 0 ? (
-                    <p className="empty-note">None</p>
-                  ) : (
-                    <ul className="edge-list">
-                      {selectedPart.functions.map((fn) => (
-                        <li key={fn.id}>
-                          <button
-                            type="button"
-                            className="edge-item clickable"
-                            onClick={() =>
-                              openItem({ type: 'symbol', id: String(fn.id) })
-                            }
-                          >
-                            <div className="edge-main">
-                              <span className="edge-symbol">{fn.name}</span>
-                              <span className="edge-loc mono">
-                                {fn.file}:{fn.line}
-                              </span>
-                            </div>
-                            <span className="kind-badge">{fn.kind}</span>
-                          </button>
-                        </li>
-                      ))}
-                    </ul>
-                  )}
-                </div>
-              </div>
-            </div>
+            <PartView
+              part={selectedPart}
+              onOpenPart={(p) => openItem({ type: 'part', path: p })}
+              onOpenSymbol={(id) => openItem({ type: 'symbol', id })}
+            />
           )}
 
           {loadingDetail && <p className="empty-note">Loading…</p>}
 
           {!loadingDetail && selection?.type === 'symbol' && symbolData && (
             <div className="detail-body">
+              <nav className="breadcrumb mono" aria-label="Breadcrumb">
+                <button
+                  type="button"
+                  className="crumb-link"
+                  onClick={() => openItem({ type: 'part', path: symbolPartDir })}
+                >
+                  {symbolPartDir}
+                </button>
+                <span className="crumb-sep">›</span>
+                <button
+                  type="button"
+                  className="crumb-link"
+                  onClick={() => openItem({ type: 'part', path: symbolPartDir })}
+                >
+                  {basename(symbolData.file)}
+                </button>
+                <span className="crumb-sep">›</span>
+                <span className="crumb-current">{symbolData.name}</span>
+              </nav>
+
               <div className="detail-header">
                 <div className="view-header-row">
                   <div className="detail-title-row">
@@ -717,9 +823,6 @@ export function App() {
                     </button>
                   </div>
                 </div>
-                <div className="detail-path mono">
-                  {symbolData.file}:{symbolData.start_line}-{symbolData.end_line}
-                </div>
               </div>
 
               {symbolTab === 'graph' ? (
@@ -735,11 +838,30 @@ export function App() {
                     <pre className="doc-comment">{symbolData.comment}</pre>
                   )}
 
-                  <div
-                    className="code-block"
-                    style={{ counterReset: `line ${symbolData.start_line - 1}` }}
-                    dangerouslySetInnerHTML={{ __html: codeHTML }}
-                  />
+                  <div className="editor-card">
+                    <div className="editor-header">
+                      <span className="editor-path mono">
+                        {symbolData.file}:{symbolData.start_line}-{symbolData.end_line}
+                      </span>
+                      <div className="editor-actions">
+                        <span className="kind-badge mono">
+                          {langFromFile(symbolData.file)}
+                        </span>
+                        <button
+                          type="button"
+                          className={`copy-btn ${copied ? 'copied' : ''}`}
+                          onClick={() => copyText(symbolData.code || '')}
+                        >
+                          {copied ? 'Copied!' : 'Copy code'}
+                        </button>
+                      </div>
+                    </div>
+                    <div
+                      className="code-block"
+                      style={{ counterReset: `line ${symbolData.start_line - 1}` }}
+                      dangerouslySetInnerHTML={{ __html: codeHTML }}
+                    />
+                  </div>
 
                   <div className="relations">
                     <RelationList
@@ -765,16 +887,32 @@ export function App() {
                   <span className="kind-badge">{chunkData.language || 'text'}</span>
                   <h1 className="detail-title">{basename(chunkData.file)}</h1>
                 </div>
-                <div className="detail-path mono">
-                  {chunkData.file}:{chunkData.start_line}-{chunkData.end_line}
-                </div>
               </div>
 
-              <div
-                className="code-block"
-                style={{ counterReset: `line ${chunkData.start_line - 1}` }}
-                dangerouslySetInnerHTML={{ __html: codeHTML }}
-              />
+              <div className="editor-card">
+                <div className="editor-header">
+                  <span className="editor-path mono">
+                    {chunkData.file}:{chunkData.start_line}-{chunkData.end_line}
+                  </span>
+                  <div className="editor-actions">
+                    <span className="kind-badge mono">
+                      {langFromFile(chunkData.file, chunkData.language)}
+                    </span>
+                    <button
+                      type="button"
+                      className={`copy-btn ${copied ? 'copied' : ''}`}
+                      onClick={() => copyText(chunkData.code || '')}
+                    >
+                      {copied ? 'Copied!' : 'Copy code'}
+                    </button>
+                  </div>
+                </div>
+                <div
+                  className="code-block"
+                  style={{ counterReset: `line ${chunkData.start_line - 1}` }}
+                  dangerouslySetInnerHTML={{ __html: codeHTML }}
+                />
+              </div>
             </div>
           )}
         </section>
@@ -783,7 +921,7 @@ export function App() {
   );
 }
 
-// RelationList renders either "Called by" or "Calls" with certain/likely badges.
+// RelationList renders either "Called by" or "Calls" with certain/likely pills.
 function RelationList({
   title,
   items,
@@ -797,7 +935,7 @@ function RelationList({
     <div className="relation-card">
       <div className="section-heading">
         <span>{title}</span>
-        <span className="muted">{items.length}</span>
+        <span className="count-pill">{items.length}</span>
       </div>
       {items.length === 0 ? (
         <p className="empty-note">None</p>
@@ -814,7 +952,7 @@ function RelationList({
                   onClick={() => clickable && onOpen(edge.id!)}
                 >
                   <div className="edge-main">
-                    <span className="edge-symbol">{edge.symbol}</span>
+                    <span className="edge-symbol mono">{edge.symbol}</span>
                     <span className="edge-loc mono">
                       {edge.file}:{edge.line}
                     </span>

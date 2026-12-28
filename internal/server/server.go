@@ -89,13 +89,22 @@ type symbolResponse struct {
 	Callees   []edgeItem `json:"callees"`
 }
 
-// partSymbolItem is a clickable function, method, or class inside a part.
+// partSymbolItem is a clickable symbol inside a part or overview tour list.
 type partSymbolItem struct {
-	ID   int64  `json:"id"`
-	Name string `json:"name"`
-	Kind string `json:"kind"`
-	File string `json:"file"`
-	Line int    `json:"line"`
+	ID      int64  `json:"id"`
+	Name    string `json:"name"`
+	Kind    string `json:"kind"`
+	File    string `json:"file"`
+	Line    int    `json:"line"`
+	Public  bool   `json:"public,omitempty"`
+	Callers int    `json:"callers,omitempty"`
+}
+
+// partFileGroup groups a single file's symbols inside a part for collapsible
+// file cards in the redesigned Part view.
+type partFileGroup struct {
+	File    string           `json:"file"`
+	Symbols []partSymbolItem `json:"symbols"`
 }
 
 // partItem describes one main source folder on the newcomer home screen.
@@ -104,6 +113,8 @@ type partItem struct {
 	Description string           `json:"description"`
 	Uses        []string         `json:"uses"`
 	Files       []string         `json:"files"`
+	SymbolCount int              `json:"symbol_count"`
+	FileGroups  []partFileGroup  `json:"file_groups"`
 	Functions   []partSymbolItem `json:"functions"`
 }
 
@@ -114,6 +125,7 @@ type overviewResponse struct {
 	RunCommands   []structural.RunCommand `json:"run_commands"`
 	EntryPoints   []structural.EntryPoint `json:"entry_points"`
 	PublicSymbols []partSymbolItem        `json:"public_symbols"`
+	TopSymbols    []partSymbolItem        `json:"top_symbols"`
 	Parts         []partItem              `json:"parts"`
 }
 
@@ -191,6 +203,7 @@ func New(root string, db *store.DB, cfg config.Config, facts structural.Facts) (
 	}
 
 	parts := buildParts(root, allSymbols, allCalls, symbolsByName, importsByFile, callerCounts)
+	topSymbols := buildTopSymbols(allSymbols, callerCounts)
 
 	return &Server{
 		db:            db,
@@ -207,6 +220,7 @@ func New(root string, db *store.DB, cfg config.Config, facts structural.Facts) (
 			RunCommands:   runCommands,
 			EntryPoints:   entries,
 			PublicSymbols: publicSymbols,
+			TopSymbols:    topSymbols,
 			Parts:         parts,
 		},
 	}, nil
@@ -734,6 +748,46 @@ func buildPublicSymbols(allSymbols []store.SymbolRow, callerCounts map[int64]int
 	return out
 }
 
+// buildTopSymbols returns the top 8 non-test functions, methods, or classes
+// ranked by incoming certain caller count for the Quick Start Tour card.
+func buildTopSymbols(allSymbols []store.SymbolRow, callerCounts map[int64]int) []partSymbolItem {
+	var items []partSymbolItem
+	for _, s := range allSymbols {
+		if search.IsTestPath(s.RelPath) {
+			continue
+		}
+		if s.Kind != "function" && s.Kind != "method" && s.Kind != "class" {
+			continue
+		}
+		c := callerCounts[s.ID]
+		if c == 0 {
+			continue
+		}
+		items = append(items, partSymbolItem{
+			ID:      s.ID,
+			Name:    s.Name,
+			Kind:    s.Kind,
+			File:    s.RelPath,
+			Line:    s.StartLine,
+			Public:  isPublicSymbol(s),
+			Callers: c,
+		})
+	}
+	sort.Slice(items, func(i, j int) bool {
+		if items[i].Callers != items[j].Callers {
+			return items[i].Callers > items[j].Callers
+		}
+		if items[i].Name != items[j].Name {
+			return items[i].Name < items[j].Name
+		}
+		return items[i].File < items[j].File
+	})
+	if len(items) > 8 {
+		items = items[:8]
+	}
+	return items
+}
+
 // buildParts groups non-test source files by folder, attaches each folder's
 // factual description (or "no description"), records outgoing certain-link
 // dependencies between folders, and lists each folder's main functions/classes.
@@ -846,11 +900,47 @@ func buildParts(
 			})
 		}
 
+		// Group every non-test symbol in this part by file, sorted public first
+		// then private helpers, then line number, for collapsible file cards.
+		symsByFile := map[string][]store.SymbolRow{}
+		for _, s := range symsByDir[dir] {
+			symsByFile[s.RelPath] = append(symsByFile[s.RelPath], s)
+		}
+		fileGroups := make([]partFileGroup, 0, len(files))
+		for _, f := range files {
+			list := symsByFile[f]
+			sort.Slice(list, func(i, j int) bool {
+				pi, pj := isPublicSymbol(list[i]), isPublicSymbol(list[j])
+				if pi != pj {
+					return pi
+				}
+				if list[i].StartLine != list[j].StartLine {
+					return list[i].StartLine < list[j].StartLine
+				}
+				return list[i].Name < list[j].Name
+			})
+			grouped := make([]partSymbolItem, 0, len(list))
+			for _, s := range list {
+				grouped = append(grouped, partSymbolItem{
+					ID:      s.ID,
+					Name:    s.Name,
+					Kind:    s.Kind,
+					File:    s.RelPath,
+					Line:    s.StartLine,
+					Public:  isPublicSymbol(s),
+					Callers: callerCounts[s.ID],
+				})
+			}
+			fileGroups = append(fileGroups, partFileGroup{File: f, Symbols: grouped})
+		}
+
 		parts = append(parts, partItem{
 			Path:        dir,
 			Description: structural.FolderDescription(root, dir),
 			Uses:        uses,
 			Files:       files,
+			SymbolCount: len(symsByDir[dir]),
+			FileGroups:  fileGroups,
 			Functions:   funcs,
 		})
 	}
