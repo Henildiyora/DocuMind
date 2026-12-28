@@ -1,47 +1,40 @@
-# Byte-compiled / optimized / DLL files
-__pycache__/
-*.py[codz]
-*$py.class
+# Go build artifacts
+/bin/
+*.test
+*.out
+coverage.out
 
-# C extensions
+# C extensions (tree-sitter / cgo)
 *.so
-# Distribution / packaging
-build/
-dist/
-*.egg-info/
-*.egg
-MANIFEST
-# Virtual environments
-.venv/
-venv/
-env/
-DocuMind_venv/
-# Caches
-.pytest_cache/
-.mypy_cache/
-.ruff_cache/
-hf_cache/
+*.o
+*.a
+
 # DocuMind per-project index (stores embeddings + BM25 + sqlite)
 .documind/
+
 # Exclusive indexer lock (next to .documind/)
 .documind-index.lock
+
 # Logs
 *.log
+
 # OS
 .DS_Store
 Thumbs.db
+
 # Editor
 .vscode/
 .idea/
-# Env / secrets
+
+# Env / secrets (none required today, but keep blocked)
 .env
 .env.*
-!.env.example
-# Local LanceDB / spike artifacts (keep placeholder README for Docker COPY)
-/data/**
-!/data/lancedb/
-!/data/lancedb/README.md
-/spikes/
-/bin/
-web/node_modules/
-web/dist/
+
+# Legacy Python leftovers (kept so a mixed checkout stays clean)
+__pycache__/
+*.py[codz]
+.venv/
+venv/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/

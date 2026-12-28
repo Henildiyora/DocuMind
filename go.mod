@@ -1,40 +1,26 @@
 module github.com/Henildiyora/DocuMind
 
-go 1.27.4
+go 1.26.3
 
 require (
-	github.com/Detective-XH/gopdf v0.8.7
-	github.com/apache/arrow/go/v17 v17.0.0
-	github.com/lancedb/lancedb-go v0.2.0
-	github.com/openai/openai-go/v3 v3.111.0
-	golang.org/x/time v0.16.0
-	gopkg.in/yaml.v3 v3.0.1
+	github.com/gofrs/flock v0.13.0
+	github.com/mattn/go-isatty v0.0.20
+	github.com/odvcencio/gotreesitter v0.59.0
+	github.com/pelletier/go-toml/v2 v2.4.3
+	github.com/spf13/cobra v1.10.2
+	modernc.org/sqlite v1.54.0
 )
 
 require (
-	github.com/coder/websocket v1.8.15 // indirect
-	github.com/ebitengine/purego v0.10.2 // indirect
-	github.com/goccy/go-json v0.10.3 // indirect
-	github.com/google/flatbuffers v24.3.25+incompatible // indirect
-	github.com/klauspost/compress v1.17.9 // indirect
-	github.com/klauspost/cpuid/v2 v2.2.8 // indirect
-	github.com/pierrec/lz4/v4 v4.1.21 // indirect
-	github.com/tidwall/gjson v1.20.6 // indirect
-	github.com/tidwall/match v1.1.1 // indirect
-	github.com/tidwall/pretty v1.3.0 // indirect
-	github.com/tidwall/sjson v1.2.5 // indirect
-	github.com/zeebo/xxh3 v1.0.2 // indirect
-	go.lancedb.io/lancedb-go/artifacts/darwin-arm64 v0.1.0 // indirect
-	go.lancedb.io/lancedb-go/artifacts/linux-amd64 v0.1.0 // indirect
-	go.lancedb.io/lancedb-go/artifacts/linux-arm64 v0.1.0 // indirect
-	go.lancedb.io/lancedb-go/artifacts/windows-amd64 v0.1.0 // indirect
-	go.lancedb.io/lancedb-go/artifacts/windows-arm64 v0.1.0 // indirect
-	golang.org/x/exp v0.0.0-20240222234643-814bf88cf225 // indirect
-	golang.org/x/mod v0.41.0 // indirect
-	golang.org/x/sync v0.24.0 // indirect
-	golang.org/x/sys v0.49.0 // indirect
-	golang.org/x/telemetry v0.0.0-20260924152758-ed294f943157 // indirect
-	golang.org/x/text v0.43.0 // indirect
-	golang.org/x/tools v0.51.0 // indirect
-	golang.org/x/xerrors v0.0.0-20231012003039-104605ab7028 // indirect
+	github.com/dustin/go-humanize v1.0.1 // indirect
+	github.com/google/uuid v1.6.0 // indirect
+	github.com/inconshreveable/mousetrap v1.1.0 // indirect
+	github.com/ncruces/go-strftime v1.0.0 // indirect
+	github.com/remyoudompheng/bigfft v0.0.0-20230129092748-24d4a6f8daec // indirect
+	github.com/spf13/pflag v1.0.9 // indirect
+	golang.org/x/sync v0.22.0 // indirect
+	golang.org/x/sys v0.46.0 // indirect
+	modernc.org/libc v1.74.1 // indirect
+	modernc.org/mathutil v1.7.1 // indirect
+	modernc.org/memory v1.11.0 // indirect
 )
