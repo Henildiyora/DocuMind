@@ -11,6 +11,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { GraphView } from './GraphView';
 import { highlightCode, langFromFile } from './highlight';
+import { ImpactView } from './ImpactView';
 import { PartView, type PartItem, type PartSymbol } from './PartView';
 
 interface RunCommand {
@@ -147,7 +148,7 @@ export function App() {
   const [error, setError] = useState('');
   const [theme, setTheme] = useState<ThemeMode>('system');
   const [overviewTab, setOverviewTab] = useState<'overview' | 'map'>('overview');
-  const [symbolTab, setSymbolTab] = useState<'code' | 'graph'>('code');
+  const [symbolTab, setSymbolTab] = useState<'code' | 'graph' | 'impact'>('code');
   const searchInputRef = useRef<HTMLInputElement>(null);
 
   // Apply explicit light/dark override on <html>; "system" delegates to CSS media query.
@@ -821,6 +822,15 @@ export function App() {
                     >
                       Call Graph
                     </button>
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={symbolTab === 'impact'}
+                      className={`tab-btn ${symbolTab === 'impact' ? 'active' : ''}`}
+                      onClick={() => setSymbolTab('impact')}
+                    >
+                      Impact
+                    </button>
                   </div>
                 </div>
               </div>
@@ -830,6 +840,11 @@ export function App() {
                   scope="symbol"
                   symbolId={String(symbolData.id)}
                   onOpenPart={(p) => openItem({ type: 'part', path: p })}
+                  onOpenSymbol={(id) => openItem({ type: 'symbol', id })}
+                />
+              ) : symbolTab === 'impact' ? (
+                <ImpactView
+                  symbolId={String(symbolData.id)}
                   onOpenSymbol={(id) => openItem({ type: 'symbol', id })}
                 />
               ) : (

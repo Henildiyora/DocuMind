@@ -28,14 +28,15 @@ import (
 // Server holds the precomputed index graph and handles the /api/* HTTP routes
 // plus static embedded UI assets.
 type Server struct {
-	db            *store.DB
-	retriever     *search.Retriever
-	cfg           config.Config
-	overview      overviewResponse
-	symbolsByID   map[int64]store.SymbolRow
-	symbolsByName map[string][]store.SymbolRow
-	importsByFile map[string][]store.ImportRow
-	calls         []store.CallRow
+	db              *store.DB
+	retriever       *search.Retriever
+	cfg             config.Config
+	overview        overviewResponse
+	symbolsByID     map[int64]store.SymbolRow
+	symbolsByName   map[string][]store.SymbolRow
+	importsByFile   map[string][]store.ImportRow
+	calls           []store.CallRow
+	callersByTarget map[int64][]edgeItem
 }
 
 // searchResultItem is one row returned by GET /api/search?q=. Type is
@@ -159,6 +160,38 @@ type graphResponse struct {
 	Edges []graphEdge `json:"edges"`
 }
 
+// impactSymbol describes the root symbol of GET /api/impact.
+type impactSymbol struct {
+	ID   int64  `json:"id"`
+	Name string `json:"name"`
+	Kind string `json:"kind"`
+	Path string `json:"path"`
+	Line int    `json:"line"`
+}
+
+// impactItem describes one impacted caller discovered during reverse BFS.
+type impactItem struct {
+	ID         int64  `json:"id"`
+	Name       string `json:"name"`
+	Kind       string `json:"kind"`
+	Path       string `json:"path"`
+	Line       int    `json:"line"`
+	Confidence string `json:"confidence"`
+	ViaName    string `json:"via_name"`
+}
+
+type impactLevel struct {
+	Hop   int          `json:"hop"`
+	Items []impactItem `json:"items"`
+}
+
+type impactResponse struct {
+	Symbol impactSymbol  `json:"symbol"`
+	Depth  int           `json:"depth"`
+	Total  int           `json:"total"`
+	Levels []impactLevel `json:"levels"`
+}
+
 // New loads indexed symbols, calls, imports, and structural facts from SQLite
 // and root once at startup, returning a ready-to-serve Server.
 func New(root string, db *store.DB, cfg config.Config, facts structural.Facts) (*Server, error) {
@@ -204,15 +237,17 @@ func New(root string, db *store.DB, cfg config.Config, facts structural.Facts) (
 
 	parts := buildParts(root, allSymbols, allCalls, symbolsByName, importsByFile, callerCounts)
 	topSymbols := buildTopSymbols(allSymbols, callerCounts)
+	callersByTarget := buildCallersIndex(allCalls, symbolsByName, importsByFile)
 
 	return &Server{
-		db:            db,
-		retriever:     &search.Retriever{DB: db, Cfg: cfg},
-		cfg:           cfg,
-		symbolsByID:   symbolsByID,
-		symbolsByName: symbolsByName,
-		importsByFile: importsByFile,
-		calls:         allCalls,
+		db:              db,
+		retriever:       &search.Retriever{DB: db, Cfg: cfg},
+		cfg:             cfg,
+		symbolsByID:     symbolsByID,
+		symbolsByName:   symbolsByName,
+		importsByFile:   importsByFile,
+		calls:           allCalls,
+		callersByTarget: callersByTarget,
 		overview: overviewResponse{
 			Project:       filepath.Base(facts.Root),
 			ReadmePath:    facts.ReadmePath,
@@ -235,6 +270,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/chunk", s.handleChunk)
 	mux.HandleFunc("GET /api/overview", s.handleOverview)
 	mux.HandleFunc("GET /api/graph", s.handleGraph)
+	mux.HandleFunc("GET /api/impact", s.handleImpact)
 
 	// Serve embedded frontend assets; fall back to index.html for client URLs
 	// such as "/?symbol=228" or "/?part=internal/cli" so refreshes and Back work.
@@ -602,6 +638,173 @@ func (s *Server) handleGraph(w http.ResponseWriter, r *http.Request) {
 	default:
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "scope must be 'overview' or 'symbol'"})
 	}
+}
+
+// buildCallersIndex precomputes reverse call edges (target symbol ID -> caller
+// symbols) once at startup so multi-hop /api/impact BFS runs in microseconds.
+func buildCallersIndex(
+	allCalls []store.CallRow,
+	symbolsByName map[string][]store.SymbolRow,
+	importsByFile map[string][]store.ImportRow,
+) map[int64][]edgeItem {
+	index := map[int64][]edgeItem{}
+	seen := map[string]bool{}
+	for _, call := range allCalls {
+		if call.CallerSymbol == "" {
+			continue
+		}
+		// Match caller symbol ID once for this call site.
+		var callerID int64
+		for _, cs := range symbolsByName[call.CallerSymbol] {
+			if cs.RelPath == call.CallerFile && cs.StartLine <= call.CallerLine && cs.EndLine >= call.CallerLine {
+				callerID = cs.ID
+				break
+			}
+		}
+		if callerID == 0 {
+			continue
+		}
+		for _, link := range navigation.LinkCall(call, symbolsByName, importsByFile) {
+			key := strconv.FormatInt(link.Target.ID, 10) + "|" + strconv.FormatInt(callerID, 10) + "|" + link.Confidence
+			if seen[key] {
+				continue
+			}
+			seen[key] = true
+			index[link.Target.ID] = append(index[link.Target.ID], edgeItem{
+				ID:         callerID,
+				Symbol:     call.CallerSymbol,
+				File:       call.CallerFile,
+				Line:       call.CallerLine,
+				Confidence: link.Confidence,
+			})
+		}
+	}
+	return index
+}
+
+// handleImpact serves GET /api/impact?id=<symbol_id>&depth=2.
+// It performs a cycle-safe reverse-caller BFS up to depth hops (default 2,
+// clamped to [1, 3]), excluding the root symbol itself. Path confidence stays
+// "certain" only when every edge along the hop chain is "certain".
+func (s *Server) handleImpact(w http.ResponseWriter, r *http.Request) {
+	rawID := strings.TrimSpace(r.URL.Query().Get("id"))
+	id, err := strconv.ParseInt(rawID, 10, 64)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid symbol id"})
+		return
+	}
+
+	depth := 2
+	if rawDepth := strings.TrimSpace(r.URL.Query().Get("depth")); rawDepth != "" {
+		parsed, err := strconv.Atoi(rawDepth)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid depth"})
+			return
+		}
+		if parsed < 1 {
+			parsed = 1
+		} else if parsed > 3 {
+			parsed = 3
+		}
+		depth = parsed
+	}
+
+	root, ok := s.symbolsByID[id]
+	if !ok {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "symbol not found"})
+		return
+	}
+
+	type frontierNode struct {
+		id         int64
+		name       string
+		confidence string
+	}
+
+	visited := map[int64]bool{root.ID: true}
+	frontier := []frontierNode{{id: root.ID, name: root.Name, confidence: navigation.ConfidenceCertain}}
+	levels := []impactLevel{}
+	total := 0
+
+	for hop := 1; hop <= depth && len(frontier) > 0; hop++ {
+		nextMap := map[int64]*impactItem{}
+		nextOrder := []int64{}
+
+		for _, cur := range frontier {
+			for _, edge := range s.callersByTarget[cur.id] {
+				if visited[edge.ID] {
+					continue
+				}
+				sym, exists := s.symbolsByID[edge.ID]
+				if !exists {
+					continue
+				}
+				conf := navigation.ConfidenceLikely
+				if cur.confidence == navigation.ConfidenceCertain && edge.Confidence == navigation.ConfidenceCertain {
+					conf = navigation.ConfidenceCertain
+				}
+				if existing, seenInHop := nextMap[edge.ID]; seenInHop {
+					if existing.Confidence != navigation.ConfidenceCertain && conf == navigation.ConfidenceCertain {
+						existing.Confidence = navigation.ConfidenceCertain
+						existing.ViaName = cur.name
+					}
+					continue
+				}
+				nextMap[edge.ID] = &impactItem{
+					ID:         sym.ID,
+					Name:       sym.Name,
+					Kind:       sym.Kind,
+					Path:       sym.RelPath,
+					Line:       sym.StartLine,
+					Confidence: conf,
+					ViaName:    cur.name,
+				}
+				nextOrder = append(nextOrder, edge.ID)
+			}
+		}
+
+		if len(nextOrder) == 0 {
+			break
+		}
+
+		items := make([]impactItem, 0, len(nextOrder))
+		nextFrontier := make([]frontierNode, 0, len(nextOrder))
+		for _, nid := range nextOrder {
+			visited[nid] = true
+			item := *nextMap[nid]
+			items = append(items, item)
+			nextFrontier = append(nextFrontier, frontierNode{
+				id: item.ID, name: item.Name, confidence: item.Confidence,
+			})
+		}
+
+		sort.Slice(items, func(i, j int) bool {
+			if items[i].Confidence != items[j].Confidence {
+				return items[i].Confidence == navigation.ConfidenceCertain
+			}
+			if items[i].Path != items[j].Path {
+				return items[i].Path < items[j].Path
+			}
+			return items[i].Line < items[j].Line
+		})
+
+		levels = append(levels, impactLevel{Hop: hop, Items: items})
+		total += len(items)
+		frontier = nextFrontier
+	}
+
+	writeJSON(w, http.StatusOK, impactResponse{
+		Symbol: impactSymbol{
+			ID:   root.ID,
+			Name: root.Name,
+			Kind: root.Kind,
+			Path: root.RelPath,
+			Line: root.StartLine,
+		},
+		Depth:  depth,
+		Total:  total,
+		Levels: levels,
+	})
 }
 
 // handleOverview returns the newcomer home-screen overview computed at startup.

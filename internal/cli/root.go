@@ -20,6 +20,7 @@ var Version = "dev"
 func NewRootCmd() *cobra.Command {
 	host := defaultHost
 	port := defaultPort
+	noOpen := false
 
 	root := &cobra.Command{
 		Use:           "documind [path]",
@@ -33,11 +34,12 @@ func NewRootCmd() *cobra.Command {
 			if len(args) == 0 {
 				return cmd.Help()
 			}
-			return runServe(args[0], host, port)
+			return runServe(args[0], host, port, noOpen)
 		},
 	}
 	root.Flags().StringVar(&host, "host", defaultHost, "Host address to bind when running `documind <path>`.")
 	root.Flags().IntVar(&port, "port", defaultPort, "Port to listen on when running `documind <path>`.")
+	root.Flags().BoolVar(&noOpen, "no-open", false, "Do not automatically open the browser when running `documind <path>`.")
 
 	root.AddCommand(
 		newIndexCmd(),
