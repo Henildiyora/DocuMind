@@ -1,5 +1,5 @@
-// Package server serves DocuMind's local read-only JSON HTTP API using Go's
-// standard net/http library.
+// Package server serves DocuMind's local read-only JSON HTTP API and the
+// embedded web frontend using Go's standard net/http library.
 //
 // All responses are built strictly from the SQLite index and project facts
 // gathered at startup. No endpoint ever reads a file path supplied in a
@@ -10,10 +10,12 @@ import (
 	"encoding/json"
 	"io/fs"
 	"net/http"
+	"path"
 	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
+	"unicode"
 
 	"github.com/Henildiyora/DocuMind/internal/config"
 	"github.com/Henildiyora/DocuMind/internal/navigation"
@@ -23,7 +25,8 @@ import (
 	"github.com/Henildiyora/DocuMind/web"
 )
 
-// Server holds the precomputed index graph and handles the /api/* HTTP routes.
+// Server holds the precomputed index graph and handles the /api/* HTTP routes
+// plus static embedded UI assets.
 type Server struct {
 	db            *store.DB
 	retriever     *search.Retriever
@@ -86,22 +89,32 @@ type symbolResponse struct {
 	Callees   []edgeItem `json:"callees"`
 }
 
-type topFunctionItem struct {
-	ID      int64  `json:"id"`
-	Name    string `json:"name"`
-	Kind    string `json:"kind"`
-	File    string `json:"file"`
-	Line    int    `json:"line"`
-	Callers int    `json:"callers"`
+// partSymbolItem is a clickable function, method, or class inside a part.
+type partSymbolItem struct {
+	ID   int64  `json:"id"`
+	Name string `json:"name"`
+	Kind string `json:"kind"`
+	File string `json:"file"`
+	Line int    `json:"line"`
+}
+
+// partItem describes one main source folder on the newcomer home screen.
+type partItem struct {
+	Path        string           `json:"path"`
+	Description string           `json:"description"`
+	Uses        []string         `json:"uses"`
+	Files       []string         `json:"files"`
+	Functions   []partSymbolItem `json:"functions"`
 }
 
 type overviewResponse struct {
-	Project      string            `json:"project"`
-	Files        int               `json:"files"`
-	Symbols      int               `json:"symbols"`
-	Languages    map[string]int    `json:"languages"`
-	EntryPoints  []string          `json:"entry_points"`
-	TopFunctions []topFunctionItem `json:"top_functions"`
+	Project       string                  `json:"project"`
+	ReadmePath    string                  `json:"readme_path"`
+	Description   string                  `json:"description"`
+	RunCommands   []structural.RunCommand `json:"run_commands"`
+	EntryPoints   []structural.EntryPoint `json:"entry_points"`
+	PublicSymbols []partSymbolItem        `json:"public_symbols"`
+	Parts         []partItem              `json:"parts"`
 }
 
 // New loads indexed symbols, calls, imports, and structural facts from SQLite
@@ -131,16 +144,25 @@ func New(root string, db *store.DB, cfg config.Config, facts structural.Facts) (
 		importsByFile[imp.RelPath] = append(importsByFile[imp.RelPath], imp)
 	}
 
-	entryPoints := facts.EntryPoints
-	if entryPoints == nil {
-		entryPoints = []string{}
-	}
-	languages := facts.LanguageCounts
-	if languages == nil {
-		languages = map[string]int{}
+	// Count certain callers per symbol once so parts and library fallback lists
+	// highlight the most central functions without inventing rankings.
+	callerCounts := countCertainCallers(allSymbols, allCalls, symbolsByName, importsByFile)
+
+	// Build real entry points: Go main functions plus Python/package.json entries.
+	entries := buildEntryPoints(allSymbols, facts.ScriptEntries)
+	publicSymbols := []partSymbolItem{}
+	if len(entries) == 0 {
+		publicSymbols = buildPublicSymbols(allSymbols, callerCounts)
 	}
 
-	s := &Server{
+	runCommands := facts.RunCommands
+	if runCommands == nil {
+		runCommands = []structural.RunCommand{}
+	}
+
+	parts := buildParts(root, allSymbols, allCalls, symbolsByName, importsByFile, callerCounts)
+
+	return &Server{
 		db:            db,
 		retriever:     &search.Retriever{DB: db, Cfg: cfg},
 		cfg:           cfg,
@@ -149,16 +171,15 @@ func New(root string, db *store.DB, cfg config.Config, facts structural.Facts) (
 		importsByFile: importsByFile,
 		calls:         allCalls,
 		overview: overviewResponse{
-			Project:      filepath.Base(facts.Root),
-			Files:        facts.FileCount,
-			Symbols:      len(allSymbols),
-			Languages:    languages,
-			EntryPoints:  entryPoints,
-			TopFunctions: computeTopFunctions(allSymbols, allCalls, symbolsByName, importsByFile),
+			Project:       filepath.Base(facts.Root),
+			ReadmePath:    facts.ReadmePath,
+			Description:   facts.Description,
+			RunCommands:   runCommands,
+			EntryPoints:   entries,
+			PublicSymbols: publicSymbols,
+			Parts:         parts,
 		},
-	}
-	_ = root
-	return s, nil
+	}, nil
 }
 
 // Handler returns the http.Handler serving the /api/* endpoints and the
@@ -171,7 +192,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/overview", s.handleOverview)
 
 	// Serve embedded frontend assets; fall back to index.html for client URLs
-	// such as "/?symbol=228" so refreshes and browser Back always render.
+	// such as "/?symbol=228" or "/?part=internal/cli" so refreshes and Back work.
 	distFS, err := fs.Sub(web.DistFS, "dist")
 	if err == nil {
 		fileServer := http.FileServer(http.FS(distFS))
@@ -351,7 +372,7 @@ func (s *Server) handleSymbol(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-// handleOverview returns the project overview computed at startup.
+// handleOverview returns the newcomer home-screen overview computed at startup.
 func (s *Server) handleOverview(w http.ResponseWriter, _ *http.Request) {
 	writeJSON(w, http.StatusOK, s.overview)
 }
@@ -367,16 +388,13 @@ func (s *Server) symbolCodeAndComment(sym store.SymbolRow) (code, comment string
 		return "", "", nil
 	}
 
-	// Build a line-number map from overlapping indexed chunks so nested
-	// declarations slice cleanly without ever reading the filesystem.
 	lines := map[int]string{}
 	minLine := sym.StartLine
 	for _, ch := range chunks {
 		if ch.StartLine < minLine {
 			minLine = ch.StartLine
 		}
-		split := strings.Split(ch.Text, "\n")
-		for i, line := range split {
+		for i, line := range strings.Split(ch.Text, "\n") {
 			ln := ch.StartLine + i
 			if _, exists := lines[ln]; !exists {
 				lines[ln] = line
@@ -392,8 +410,6 @@ func (s *Server) symbolCodeAndComment(sym store.SymbolRow) (code, comment string
 	}
 	code = strings.Join(codeLines, "\n")
 
-	// Collect contiguous leading comment lines directly above sym.StartLine
-	// within the indexed chunks.
 	var commentLines []string
 	for ln := sym.StartLine - 1; ln >= minLine; ln-- {
 		text, ok := lines[ln]
@@ -406,7 +422,6 @@ func (s *Server) symbolCodeAndComment(sym store.SymbolRow) (code, comment string
 	return code, comment, nil
 }
 
-// findSymbolID locates a matching symbol ID for a chunk or caller span.
 func (s *Server) findSymbolID(relPath, name string, startLine, endLine int) int64 {
 	if name == "" {
 		return 0
@@ -419,20 +434,16 @@ func (s *Server) findSymbolID(relPath, name string, startLine, endLine int) int6
 	return 0
 }
 
-// computeTopFunctions counts distinct certain callers (excluding tests) for
-// every non-test function/method and returns the top 10.
-func computeTopFunctions(
+// countCertainCallers counts distinct non-test certain callers for each symbol.
+func countCertainCallers(
 	allSymbols []store.SymbolRow,
 	allCalls []store.CallRow,
 	symbolsByName map[string][]store.SymbolRow,
 	importsByFile map[string][]store.ImportRow,
-) []topFunctionItem {
+) map[int64]int {
 	counts := map[int64]int{}
 	seen := map[string]bool{}
-	symByID := make(map[int64]store.SymbolRow, len(allSymbols))
-	for _, sym := range allSymbols {
-		symByID[sym.ID] = sym
-	}
+	_ = allSymbols
 
 	for _, call := range allCalls {
 		if search.IsTestPath(call.CallerFile) {
@@ -442,44 +453,201 @@ func computeTopFunctions(
 			if link.Confidence != navigation.ConfidenceCertain {
 				continue
 			}
-			t := link.Target
-			if (t.Kind != "function" && t.Kind != "method") || search.IsTestPath(t.RelPath) {
-				continue
-			}
-			key := strconv.FormatInt(t.ID, 10) + "|" + call.CallerFile + "|" + strconv.Itoa(call.CallerLine)
+			key := strconv.FormatInt(link.Target.ID, 10) + "|" + call.CallerFile + "|" + strconv.Itoa(call.CallerLine)
 			if seen[key] {
 				continue
 			}
 			seen[key] = true
-			counts[t.ID]++
+			counts[link.Target.ID]++
+		}
+	}
+	return counts
+}
+
+// buildEntryPoints combines Go `func main()` symbols with Python/package.json
+// entry points detected from repository files.
+func buildEntryPoints(allSymbols []store.SymbolRow, scriptEntries []structural.EntryPoint) []structural.EntryPoint {
+	entries := []structural.EntryPoint{}
+	for _, sym := range allSymbols {
+		if sym.Kind == "function" && sym.Name == "main" && strings.HasSuffix(sym.RelPath, ".go") && !search.IsTestPath(sym.RelPath) {
+			entries = append(entries, structural.EntryPoint{
+				ID:    sym.ID,
+				Label: "main",
+				Kind:  "go main",
+				File:  sym.RelPath,
+				Line:  sym.StartLine,
+			})
+		}
+	}
+	entries = append(entries, scriptEntries...)
+	return entries
+}
+
+// buildPublicSymbols provides a fallback list of public top-level functions and
+// classes when a project (e.g. a library) has no detected entry points.
+func buildPublicSymbols(allSymbols []store.SymbolRow, callerCounts map[int64]int) []partSymbolItem {
+	var pubs []store.SymbolRow
+	for _, s := range allSymbols {
+		if search.IsTestPath(s.RelPath) || s.Parent != "" {
+			continue
+		}
+		if s.Kind != "function" && s.Kind != "class" {
+			continue
+		}
+		if !isPublicSymbol(s) {
+			continue
+		}
+		pubs = append(pubs, s)
+	}
+	sort.Slice(pubs, func(i, j int) bool {
+		ci, cj := callerCounts[pubs[i].ID], callerCounts[pubs[j].ID]
+		if ci != cj {
+			return ci > cj
+		}
+		return pubs[i].Name < pubs[j].Name
+	})
+	if len(pubs) > 12 {
+		pubs = pubs[:12]
+	}
+	out := make([]partSymbolItem, 0, len(pubs))
+	for _, s := range pubs {
+		out = append(out, partSymbolItem{ID: s.ID, Name: s.Name, Kind: s.Kind, File: s.RelPath, Line: s.StartLine})
+	}
+	return out
+}
+
+// buildParts groups non-test source files by folder, attaches each folder's
+// factual description (or "no description"), records outgoing certain-link
+// dependencies between folders, and lists each folder's main functions/classes.
+func buildParts(
+	root string,
+	allSymbols []store.SymbolRow,
+	allCalls []store.CallRow,
+	symbolsByName map[string][]store.SymbolRow,
+	importsByFile map[string][]store.ImportRow,
+	callerCounts map[int64]int,
+) []partItem {
+	filesByDir := map[string]map[string]bool{}
+	symsByDir := map[string][]store.SymbolRow{}
+
+	for _, s := range allSymbols {
+		if search.IsTestPath(s.RelPath) {
+			continue
+		}
+		dir := path.Dir(filepath.ToSlash(s.RelPath))
+		if filesByDir[dir] == nil {
+			filesByDir[dir] = map[string]bool{}
+		}
+		filesByDir[dir][s.RelPath] = true
+		symsByDir[dir] = append(symsByDir[dir], s)
+	}
+
+	// Build outgoing part-to-part dependency edges from certain call links only.
+	usesByDir := map[string]map[string]bool{}
+	for _, call := range allCalls {
+		if search.IsTestPath(call.CallerFile) {
+			continue
+		}
+		fromDir := path.Dir(filepath.ToSlash(call.CallerFile))
+		if _, ok := filesByDir[fromDir]; !ok {
+			continue
+		}
+		for _, link := range navigation.LinkCall(call, symbolsByName, importsByFile) {
+			if link.Confidence != navigation.ConfidenceCertain {
+				continue
+			}
+			if search.IsTestPath(link.Target.RelPath) {
+				continue
+			}
+			toDir := path.Dir(filepath.ToSlash(link.Target.RelPath))
+			if toDir == fromDir {
+				continue
+			}
+			if _, ok := filesByDir[toDir]; !ok {
+				continue
+			}
+			if usesByDir[fromDir] == nil {
+				usesByDir[fromDir] = map[string]bool{}
+			}
+			usesByDir[fromDir][toDir] = true
 		}
 	}
 
-	items := make([]topFunctionItem, 0, len(counts))
-	for id, n := range counts {
-		sym := symByID[id]
-		items = append(items, topFunctionItem{
-			ID:      sym.ID,
-			Name:    sym.Name,
-			Kind:    sym.Kind,
-			File:    sym.RelPath,
-			Line:    sym.StartLine,
-			Callers: n,
+	dirs := make([]string, 0, len(filesByDir))
+	for d := range filesByDir {
+		dirs = append(dirs, d)
+	}
+	sort.Strings(dirs)
+
+	parts := make([]partItem, 0, len(dirs))
+	for _, dir := range dirs {
+		files := make([]string, 0, len(filesByDir[dir]))
+		for f := range filesByDir[dir] {
+			files = append(files, f)
+		}
+		sort.Strings(files)
+
+		uses := make([]string, 0, len(usesByDir[dir]))
+		for u := range usesByDir[dir] {
+			uses = append(uses, u)
+		}
+		sort.Strings(uses)
+
+		// Sort main functions/classes: public first, then most certain callers, then name.
+		cands := make([]store.SymbolRow, 0, len(symsByDir[dir]))
+		for _, s := range symsByDir[dir] {
+			if s.Kind == "function" || s.Kind == "method" || s.Kind == "class" {
+				cands = append(cands, s)
+			}
+		}
+		sort.Slice(cands, func(i, j int) bool {
+			pi, pj := isPublicSymbol(cands[i]), isPublicSymbol(cands[j])
+			if pi != pj {
+				return pi
+			}
+			ci, cj := callerCounts[cands[i].ID], callerCounts[cands[j].ID]
+			if ci != cj {
+				return ci > cj
+			}
+			if cands[i].Name != cands[j].Name {
+				return cands[i].Name < cands[j].Name
+			}
+			return cands[i].StartLine < cands[j].StartLine
+		})
+		if len(cands) > 12 {
+			cands = cands[:12]
+		}
+		funcs := make([]partSymbolItem, 0, len(cands))
+		for _, s := range cands {
+			funcs = append(funcs, partSymbolItem{
+				ID:   s.ID,
+				Name: s.Name,
+				Kind: s.Kind,
+				File: s.RelPath,
+				Line: s.StartLine,
+			})
+		}
+
+		parts = append(parts, partItem{
+			Path:        dir,
+			Description: structural.FolderDescription(root, dir),
+			Uses:        uses,
+			Files:       files,
+			Functions:   funcs,
 		})
 	}
-	sort.Slice(items, func(i, j int) bool {
-		if items[i].Callers != items[j].Callers {
-			return items[i].Callers > items[j].Callers
-		}
-		if items[i].Name != items[j].Name {
-			return items[i].Name < items[j].Name
-		}
-		return items[i].File < items[j].File
-	})
-	if len(items) > 10 {
-		items = items[:10]
+	return parts
+}
+
+func isPublicSymbol(s store.SymbolRow) bool {
+	if s.Name == "" {
+		return false
 	}
-	return items
+	if strings.HasSuffix(s.RelPath, ".go") {
+		r := []rune(s.Name)[0]
+		return unicode.IsUpper(r)
+	}
+	return !strings.HasPrefix(s.Name, "_")
 }
 
 func isCommentLine(line string) bool {
