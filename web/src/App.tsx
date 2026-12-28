@@ -9,6 +9,7 @@
 //   Called by / Calls cards, and Code & Lists | Call Graph tabs), or text chunks.
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { AskDrawer, type AskCitation } from './AskDrawer';
 import { GraphView } from './GraphView';
 import { highlightCode, langFromFile } from './highlight';
 import { ImpactView } from './ImpactView';
@@ -149,6 +150,7 @@ export function App() {
   const [theme, setTheme] = useState<ThemeMode>('system');
   const [overviewTab, setOverviewTab] = useState<'overview' | 'map'>('overview');
   const [symbolTab, setSymbolTab] = useState<'code' | 'graph' | 'impact'>('code');
+  const [askOpen, setAskOpen] = useState(false);
   const searchInputRef = useRef<HTMLInputElement>(null);
 
   // Apply explicit light/dark override on <html>; "system" delegates to CSS media query.
@@ -384,9 +386,20 @@ export function App() {
           {!query && <kbd className="search-kbd">/</kbd>}
         </div>
 
-        <button className="theme-btn" type="button" onClick={cycleTheme} title="Switch theme">
-          {theme === 'system' ? 'Auto' : theme === 'light' ? 'Light' : 'Dark'}
-        </button>
+        <div className="topbar-actions">
+          <button
+            className={`ask-btn ${askOpen ? 'active' : ''}`}
+            type="button"
+            onClick={() => setAskOpen((o) => !o)}
+            aria-expanded={askOpen}
+            title="Ask about this repository"
+          >
+            Ask
+          </button>
+          <button className="theme-btn" type="button" onClick={cycleTheme} title="Switch theme">
+            {theme === 'system' ? 'Auto' : theme === 'light' ? 'Light' : 'Dark'}
+          </button>
+        </div>
       </header>
 
       <main className="layout">
@@ -932,6 +945,24 @@ export function App() {
           )}
         </section>
       </main>
+
+      <AskDrawer
+        open={askOpen}
+        onClose={() => setAskOpen(false)}
+        activeSymbol={
+          symbolData
+            ? {
+                id: symbolData.id,
+                name: symbolData.name,
+                file: symbolData.file,
+                line: symbolData.start_line,
+              }
+            : null
+        }
+        onOpenCitation={(c: AskCitation) =>
+          openItem({ type: c.kind === 'symbol' ? 'symbol' : 'text', id: c.id })
+        }
+      />
     </div>
   );
 }

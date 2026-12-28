@@ -271,6 +271,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/overview", s.handleOverview)
 	mux.HandleFunc("GET /api/graph", s.handleGraph)
 	mux.HandleFunc("GET /api/impact", s.handleImpact)
+	mux.HandleFunc("POST /api/ask", s.handleAsk)
 
 	// Serve embedded frontend assets; fall back to index.html for client URLs
 	// such as "/?symbol=228" or "/?part=internal/cli" so refreshes and Back work.
